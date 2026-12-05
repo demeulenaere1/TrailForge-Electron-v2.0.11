@@ -1,6 +1,9 @@
-# TrailForge 2.0.11
+# TrailForge 2.1.0
 
 Built directly from the supplied TrailForge 2.0.10 source.
+
+## Multi-day Trips
+Create a named group in the Route Library, then add existing saved projects as days—no route copies are created. Open the group to see the combined map, mileage, ascent, descent, elevation profile, and POIs from every day. Reorder days, add or remove projects, and open any day to edit its route independently. Removing a day or deleting a group does not delete the saved project.
 
 ## Overpass-first POI discovery
 TrailForge now tries four Overpass mirrors in order:

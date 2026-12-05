@@ -22,7 +22,13 @@ let map,
   profileDrag = null,
   profilePoiMarkers = [],
   elevationRequestToken = 0,
-  deletingRouteId = null;
+  deletingRouteId = null,
+  tripView = null,
+  tripPanel = null,
+  tripProfileBreaks = [],
+  tripProfileDistances = [],
+  tripProfilePois = [],
+  tripLoadToken = 0;
 const fresh = () => ({
     version: 207,
     name: "New Hiking Route",
@@ -66,9 +72,60 @@ async function init() {
     if (state) addPoint(e.latlng, "smart");
   });
   map.on("contextmenu", menu);
+  setupTripUi();
   wire();
   empty();
   library();
+}
+function setupTripUi() {
+  const routeList = $("routes");
+  const section = document.createElement("section");
+  section.id = "tripLibrary";
+  section.innerHTML =
+    '<h3>Groups</h3><div id="tripList"></div><div class="row"><button id="tripCreateGroup">Create group</button></div><div id="tripGroupForm" class="row" hidden><input id="tripGroupName" placeholder="Group name" aria-label="New group name"><button id="tripGroupSave">Create</button><button id="tripGroupCancel">Cancel</button></div>';
+  routeList.before(section);
+  tripPanel = document.createElement("div");
+  tripPanel.id = "tripEditor";
+  tripPanel.style.display = "none";
+  $("routeEditor").after(tripPanel);
+  $("tripCreateGroup").onclick = () => {
+    $("tripGroupForm").hidden = false;
+    $("tripCreateGroup").hidden = true;
+    $("tripGroupName").focus();
+  };
+  $("tripGroupSave").onclick = createTripGroup;
+  $("tripGroupCancel").onclick = () => {
+    $("tripGroupForm").hidden = true;
+    $("tripCreateGroup").hidden = false;
+    $("tripGroupName").value = "";
+  };
+  $("tripGroupName").onkeydown = (event) => {
+    if (event.key === "Enter") createTripGroup();
+    if (event.key === "Escape") $("tripGroupCancel").click();
+  };
+}
+async function createTripGroup() {
+  const name = $("tripGroupName").value.trim();
+  if (!name) {
+    toast("Enter a group name");
+    $("tripGroupName").focus();
+    return;
+  }
+  $("tripGroupSave").disabled = true;
+  let tripId;
+  try {
+    tripId = await tf.tripCreate({ name, routeIds: [] });
+  } catch (e) {
+    toast(`Could not create group: ${e.message}`);
+    $("tripGroupSave").disabled = false;
+    return;
+  }
+  $("tripGroupSave").disabled = false;
+  $("tripGroupForm").hidden = true;
+  $("tripCreateGroup").hidden = false;
+  $("tripGroupName").value = "";
+  await library();
+  await openTrip(tripId);
 }
 function wire() {
   $("libraryToggle").onclick = toggle;
@@ -182,6 +239,7 @@ function toggle() {
 function empty() {
   clearTimeout(timer);
   timer = null;
+  closeTripView();
   state = null;
   id = null;
   clearElevationProfile();
@@ -189,7 +247,9 @@ function empty() {
   $("routeEditor").style.display = "none";
   clearMap();
 }
-function newRoute() {
+async function newRoute() {
+  await flushCurrentRoute();
+  closeTripView();
   state = fresh();
   id = null;
   h = [];
@@ -200,10 +260,29 @@ function newRoute() {
   showMeta();
   render();
 }
+async function flushCurrentRoute() {
+  if (!state || deletingRouteId !== null) return;
+  if (!timer) return;
+  clearTimeout(timer);
+  timer = null;
+  await save();
+}
+function closeTripView() {
+  tripLoadToken++;
+  tripView = null;
+  tripProfileBreaks = [];
+  tripProfileDistances = [];
+  tripProfilePois = [];
+  if (tripPanel) tripPanel.style.display = "none";
+  $("profilePane").querySelector("b").textContent = "Elevation Profile";
+}
 function clearElevationProfile() {
   elevationRequestToken++;
   ep = [];
   ev = [];
+  tripProfileBreaks = [];
+  tripProfileDistances = [];
+  tripProfilePois = [];
   profileWindowStart = 0;
   profileWindowSize = 0;
   profileDrag = null;
@@ -441,6 +520,7 @@ function clearMap() {
   [...lines, ...marks].forEach((x) => map.removeLayer(x));
   lines = [];
   marks = [];
+  geom = [];
 }
 async function render() {
   clearMap();
@@ -782,40 +862,84 @@ function profile() {
     range = hi - lo || 1,
     padTop = 28,
     padBottom = 10;
-  x.beginPath();
-  visible.forEach((v, i) => {
-    let px = (i / (Math.max(1, size - 1))) * w,
-      py = h - padBottom - ((v - lo) / range) * (h - padTop - padBottom);
-    i ? x.lineTo(px, py) : x.moveTo(px, py);
+  const tripDistanceSpan =
+    tripView && tripProfileDistances.length === ev.length
+      ? tripProfileDistances[end] - tripProfileDistances[start]
+      : 0;
+  const plotX = (index) =>
+    tripDistanceSpan > 0
+      ? ((tripProfileDistances[index] - tripProfileDistances[start]) /
+          tripDistanceSpan) *
+        w
+      : ((index - start) / Math.max(1, size - 1)) * w;
+  const plotY = (value) =>
+    h - padBottom - ((value - lo) / range) * (h - padTop - padBottom);
+  const baseline = tripView ? h - padBottom : h;
+  const profileSegments = [];
+  let segmentStart = start;
+  if (tripView) {
+    tripProfileBreaks.forEach(({ index }) => {
+      profileSegments.push([segmentStart, Math.min(end, index - 1)]);
+      segmentStart = index;
+    });
+  }
+  profileSegments.push([segmentStart, end]);
+  profileSegments.forEach(([first, last]) => {
+    first = Math.max(start, first);
+    if (first > last) return;
+    x.beginPath();
+    for (let index = first; index <= last; index++) {
+      const px = plotX(index);
+      const py = plotY(ev[index]);
+      index === first ? x.moveTo(px, py) : x.lineTo(px, py);
+    }
+    x.lineTo(plotX(last), baseline);
+    x.lineTo(plotX(first), baseline);
+    x.closePath();
+    x.fillStyle = "#c8ddc9";
+    x.fill();
+    x.beginPath();
+    for (let index = first; index <= last; index++) {
+      const px = plotX(index);
+      const py = plotY(ev[index]);
+      index === first ? x.moveTo(px, py) : x.lineTo(px, py);
+    }
+    x.strokeStyle = "#256c4a";
+    x.lineWidth = 2;
+    x.stroke();
   });
-  x.lineTo(w, h);
-  x.lineTo(0, h);
-  x.closePath();
-  x.fillStyle = "#c8ddc9";
-  x.fill();
-  x.beginPath();
-  visible.forEach((v, i) => {
-    let px = (i / (Math.max(1, size - 1))) * w,
-      py = h - padBottom - ((v - lo) / range) * (h - padTop - padBottom);
-    i ? x.lineTo(px, py) : x.moveTo(px, py);
-  });
-  x.strokeStyle = "#256c4a";
-  x.lineWidth = 2;
-  x.stroke();
+  if (tripView && tripProfileBreaks.length) {
+    x.save();
+    x.setLineDash([3, 3]);
+    x.strokeStyle = "#6b7b71";
+    x.fillStyle = "#53645a";
+    x.font = "10px Segoe UI";
+    tripProfileBreaks.forEach(({ index, label }) => {
+      if (index < start || index > end) return;
+      const px = plotX(index);
+      x.beginPath();
+      x.moveTo(px, padTop);
+      x.lineTo(px, h - padBottom);
+      x.stroke();
+      x.fillText(label, clamp(px + 3, 3, Math.max(3, w - 35)), 10);
+    });
+    x.restore();
+  }
   x.font = "10px Segoe UI";
-  const visiblePois = waypointsByProfileOrder()
+  const chartPois = tripView ? tripProfilePois : waypointsByProfileOrder();
+  const visiblePois = chartPois
     .map((poi) => {
       const index = poi.index ?? 0;
       if (index < start || index > end) return null;
 
       return {
         poi,
-        x: ((index - start) / Math.max(1, size - 1)) * w,
+        x: plotX(index),
         y:
           h -
           padBottom -
           ((poi.elevation - lo) / range) * (h - padTop - padBottom),
-        label: `${poiSymbol(poi.type)} ${poi.name || poi.type || "POI"}`,
+        label: `${poi.tripDay ? `D${poi.tripDay} · ` : ""}${poiSymbol(poi.type)} ${poi.name || poi.type || "POI"}`,
       };
     })
     .filter(Boolean)
@@ -937,7 +1061,7 @@ function profile() {
   c.onlostpointercapture = endPan;
 }
 function profilePoiAt(e) {
-  if (!state?.waypoints?.length || !ev.length) return null;
+  if ((!tripView && !state?.waypoints?.length) || !ev.length) return null;
   let r = $("profile").getBoundingClientRect(),
     mx = e.clientX - r.left,
     best = null,
@@ -1323,19 +1447,37 @@ async function save() {
   library();
 }
 async function library() {
-  let a = await tf.list({ search: $("libSearch").value, filter });
+  let [a, trips] = await Promise.all([
+    tf.list({ search: $("libSearch").value, filter }),
+    tf.tripList(),
+  ]);
   $("routes").innerHTML = a
     .map(
       (r) =>
-        `<div class="route ${r.id === id ? "selected" : ""}" data-id="${r.id}"><b>${esc(r.name)}</b><small>${(r.distance_m / 1609.344).toFixed(1)} mi</small></div>`,
+        `<div class="route ${r.id === id ? "selected" : ""}" data-id="${esc(r.id)}"><b>${esc(r.name)}</b><small>${(r.distance_m / 1609.344).toFixed(1)} mi</small></div>`,
     )
     .join("");
   document
-    .querySelectorAll(".route")
+    .querySelectorAll("#routes .route")
     .forEach((x) => (x.onclick = () => openRoute(x.dataset.id)));
+  $("tripList").innerHTML = trips
+    .map(
+      (trip) =>
+        `<div class="tripCard" data-trip-id="${esc(trip.id)}"><b>${esc(trip.name)}</b><small>${trip.route_count} ${trip.route_count === 1 ? "project" : "projects"} · ${(trip.distance_m / 1609.344).toFixed(1)} mi</small></div>`,
+    )
+    .join("");
+  document.querySelectorAll(".tripCard").forEach((item) => {
+    item.onclick = () => openTrip(item.dataset.tripId);
+  });
 }
 async function openRoute(x) {
+  await flushCurrentRoute();
   let r = await tf.get(x);
+  if (!r) {
+    toast("Saved project not found");
+    return;
+  }
+  closeTripView();
   id = x;
   state = r.route;
   state.waypoints = state.waypoints || [];
@@ -1350,9 +1492,336 @@ async function openRoute(x) {
   });
   $("empty").style.display = "none";
   $("routeEditor").style.display = "block";
+  clearElevationProfile();
   showMeta();
   await render();
   if (geom.length) map.fitBounds(L.latLngBounds(geom), { padding: [35, 35] });
+}
+async function openTrip(tripId) {
+  await flushCurrentRoute();
+  const loadToken = ++tripLoadToken;
+  try {
+    const trip = await tf.tripGet(tripId);
+    if (loadToken !== tripLoadToken) return;
+    if (!trip) {
+      toast("Group not found");
+      await library();
+      return;
+    }
+    tripView = trip;
+    state = { waypoints: [] };
+    id = null;
+    clearElevationProfile();
+    $("empty").style.display = "none";
+    $("routeEditor").style.display = "none";
+    tripPanel.style.display = "block";
+    $("profilePane").querySelector("b").textContent = "Group elevation profile";
+    drawTripMap();
+    await renderTripPanel();
+    const distance = trip.stages.reduce(
+      (total, stage) =>
+        total +
+        (+stage.distance_m || lineDist(savedRouteGeometry(stage.route))),
+      0,
+    );
+    const storedAscent = trip.stages.reduce(
+      (total, stage) => total + (+stage.gain_m || 0),
+      0,
+    );
+    updateTripStats(distance, storedAscent, null);
+    await loadTripElevation(trip, loadToken);
+  } catch (e) {
+    if (loadToken === tripLoadToken) {
+      if ($("tripLoss")) $("tripLoss").textContent = "Unavailable";
+      profile();
+      toast(`Could not load group elevation: ${e.message}`);
+    }
+  }
+}
+function savedRouteGeometry(route) {
+  const geometry = [];
+  (route?.segments || []).forEach((segment) => {
+    let points = Array.isArray(segment.geometry) ? segment.geometry : [];
+    if (geometry.length && points.length) points = points.slice(1);
+    geometry.push(
+      ...points.filter(
+        (point) =>
+          Array.isArray(point) &&
+          Number.isFinite(+point[0]) &&
+          Number.isFinite(+point[1]),
+      ),
+    );
+  });
+  if (geometry.length < 2 && route?.points?.length > 1)
+    return route.points.map((point) => [+point.lat, +point.lng]);
+  return geometry;
+}
+function drawTripMap() {
+  clearMap();
+  const allPoints = [];
+  const colors = ["#e65c2f", "#256c4a", "#2878b5", "#8a4fa3", "#d28a00"];
+  tripView.stages.forEach((stage, index) => {
+    const points = savedRouteGeometry(stage.route);
+    allPoints.push(...points);
+    if (points.length > 1) {
+      const line = L.polyline(points, {
+        color: colors[index % colors.length],
+        weight: 5,
+      }).addTo(map);
+      line.bindTooltip(`Day ${index + 1}: ${esc(stage.name)}`);
+      lines.push(line);
+    }
+    (stage.route?.waypoints || []).forEach((poi) => {
+      if (!Number.isFinite(+poi.lat) || !Number.isFinite(+poi.lng)) return;
+      const name = poi.name || poi.type || "POI";
+      const marker = L.marker([+poi.lat, +poi.lng], {
+        icon: L.divIcon({ className: "poiLabel", html: esc(name) }),
+      }).addTo(map);
+      marker.bindTooltip(`Day ${index + 1}: ${esc(name)} · ${esc(poi.type || "POI")}`);
+      marks.push(marker);
+      allPoints.push([+poi.lat, +poi.lng]);
+    });
+  });
+  if (allPoints.length > 1)
+    map.fitBounds(L.latLngBounds(allPoints), { padding: [35, 35] });
+}
+async function renderTripPanel() {
+  if (!tripView) return;
+  const tripId = tripView.id;
+  const routes = await tf.list({ search: "", filter: "all" });
+  if (!tripView || tripView.id !== tripId) return;
+  const stageIds = new Set(tripView.stages.map((stage) => stage.id));
+  const tripPois = tripView.stages.flatMap((stage, stageIndex) =>
+    (stage.route?.waypoints || []).map((poi, poiIndex) => ({
+      stageIndex,
+      poiIndex,
+      poi,
+    })),
+  );
+  tripPanel.innerHTML = `
+    <h2>Group</h2>
+    <div class="row"><input id="tripNameInput" value="${esc(tripView.name)}" aria-label="Group name"><button id="tripSaveName">Save</button></div>
+    <p class="hint">Add existing saved projects as days. Each remains independently editable.</p>
+    <div class="stats tripStats">
+      <div>Distance<strong id="tripDistance">--</strong></div>
+      <div>Ascent<strong id="tripGain">--</strong></div>
+      <div>Descent<strong id="tripLoss">--</strong></div>
+    </div>
+    <h3>Days</h3>
+    <div id="tripStages">${tripView.stages
+      .map(
+        (stage, index) => `
+          <div class="tripStage">
+            <div><b>Day ${index + 1}: ${esc(stage.name)}</b><small>${((+stage.distance_m || lineDist(savedRouteGeometry(stage.route))) / 1609.344).toFixed(2)} mi</small></div>
+            <div class="row">
+              <button data-trip-open="${esc(stage.id)}">Edit project</button>
+              <button data-trip-up="${index}" ${index === 0 ? "disabled" : ""} aria-label="Move day up">↑</button>
+              <button data-trip-down="${index}" ${index === tripView.stages.length - 1 ? "disabled" : ""} aria-label="Move day down">↓</button>
+              <button data-trip-remove="${esc(stage.id)}">Remove</button>
+            </div>
+          </div>`,
+      )
+      .join("")}</div>
+    <h3>Points of Interest (${tripPois.length})</h3>
+    <div id="tripPoiList">${tripPois.length ? tripPois
+      .map(
+        ({ stageIndex, poiIndex, poi }) => `
+          <div class="tripPoi">
+            <button data-trip-poi-stage="${stageIndex}" data-trip-poi-index="${poiIndex}">${esc(poi.name || poi.type || "POI")}</button>
+            <small>Day ${stageIndex + 1} · ${esc(poi.type || "POI")}</small>
+          </div>`,
+      )
+      .join("") : '<p class="hint">No saved POIs in this group yet.</p>'}</div>
+    <div class="row"><select id="tripAddSelect" aria-label="Select saved project to add"><option value="">Add saved project…</option>${routes
+      .filter((route) => !stageIds.has(route.id))
+      .map(
+        (route) =>
+          `<option value="${esc(route.id)}">${esc(route.name)}</option>`,
+      )
+      .join("")}</select><button id="tripAddButton">Add day</button></div>
+    <div class="row"><button id="tripDeleteButton">Delete group</button><button id="tripBackButton">Route library</button></div>`;
+  $("tripSaveName").onclick = () => persistTripChanges();
+  $("tripNameInput").onkeydown = (event) => {
+    if (event.key === "Enter") persistTripChanges();
+  };
+  $("tripAddButton").onclick = () => {
+    const routeId = $("tripAddSelect").value;
+    if (routeId)
+      persistTripChanges([...tripView.stages.map((stage) => stage.id), routeId]);
+  };
+  document.querySelectorAll("[data-trip-open]").forEach((button) => {
+    button.onclick = () => openRoute(button.dataset.tripOpen);
+  });
+  document.querySelectorAll("[data-trip-poi-stage]").forEach((button) => {
+    button.onclick = () => {
+      const stage = tripView.stages[Number(button.dataset.tripPoiStage)];
+      const poi = stage?.route?.waypoints?.[Number(button.dataset.tripPoiIndex)];
+      if (poi) focusPoi(poi);
+    };
+  });
+  document.querySelectorAll("[data-trip-up], [data-trip-down]").forEach(
+    (button) => {
+      button.onclick = () => {
+        const index = Number(button.dataset.tripUp ?? button.dataset.tripDown);
+        const nextIndex = button.hasAttribute("data-trip-up")
+          ? index - 1
+          : index + 1;
+        const routeIds = tripView.stages.map((stage) => stage.id);
+        [routeIds[index], routeIds[nextIndex]] = [
+          routeIds[nextIndex],
+          routeIds[index],
+        ];
+        persistTripChanges(routeIds);
+      };
+    },
+  );
+  document.querySelectorAll("[data-trip-remove]").forEach((button) => {
+    button.onclick = () =>
+      persistTripChanges(
+        tripView.stages
+          .map((stage) => stage.id)
+          .filter((routeId) => routeId !== button.dataset.tripRemove),
+      );
+  });
+  $("tripDeleteButton").onclick = deleteTrip;
+  $("tripBackButton").onclick = () => {
+    empty();
+    library();
+  };
+}
+async function persistTripChanges(routeIds = tripView?.stages.map((stage) => stage.id)) {
+  if (!tripView || !routeIds) return;
+  const tripId = tripView.id;
+  const name = $("tripNameInput").value.trim();
+  if (!name) {
+    toast("Enter a group name");
+    return;
+  }
+  try {
+    await tf.tripSave({ id: tripId, name, routeIds });
+    await library();
+    await openTrip(tripId);
+  } catch (e) {
+    toast(`Could not save group: ${e.message}`);
+  }
+}
+async function deleteTrip() {
+  if (!tripView || !confirm(`Delete group "${tripView.name}"? Saved projects will remain.`))
+    return;
+  const tripId = tripView.id;
+  try {
+    await tf.tripDelete(tripId);
+    empty();
+    await library();
+    toast("Group deleted; saved projects were kept");
+  } catch (e) {
+    toast(`Could not delete group: ${e.message}`);
+  }
+}
+function updateTripStats(distance, gain, loss) {
+  $("tripDistance").textContent = `${(distance / 1609.344).toFixed(2)} mi`;
+  $("tripGain").textContent =
+    gain === null ? "Calculating…" : `${Math.round(gain * 3.28084)} ft`;
+  $("tripLoss").textContent =
+    loss === null ? "Calculating…" : `${Math.round(loss * 3.28084)} ft`;
+}
+async function loadTripElevation(trip, loadToken) {
+  const allPoints = [];
+  const allElevations = [];
+  const allDistances = [];
+  const allPois = [];
+  const boundaries = [];
+  let ascent = 0;
+  let descent = 0;
+  let tripDistance = 0;
+  for (let day = 0; day < trip.stages.length; day++) {
+    const routePoints = savedRouteGeometry(trip.stages[day].route);
+    if (routePoints.length < 2) continue;
+    const densePoints = dense(routePoints, cfg.elevation.sampleSpacingMeters);
+    const maxSamples = cfg.elevation.maximumSamples;
+    const samples =
+      densePoints.length <= maxSamples
+        ? densePoints
+        : Array.from(
+            { length: maxSamples },
+            (_, index) =>
+              densePoints[
+                Math.round((index * (densePoints.length - 1)) / (maxSamples - 1))
+              ],
+          );
+    const response = await tf.elevation(samples);
+    if (loadToken !== tripLoadToken || tripView?.id !== trip.id) return;
+    if (
+      !Array.isArray(response.results) ||
+      response.results.length !== samples.length ||
+      response.results.some((result) => !Number.isFinite(+result.elevation))
+    )
+      throw new Error(`Incomplete elevation data for day ${day + 1}`);
+    const elevations = response.results.map((result) => +result.elevation);
+    const profileOffset = allElevations.length;
+    (trip.stages[day].route?.waypoints || []).forEach((poi) => {
+      if (!Number.isFinite(+poi.lat) || !Number.isFinite(+poi.lng)) return;
+      let nearestIndex = 0;
+      let nearestDistance = Infinity;
+      samples.forEach((point, index) => {
+        const distance = dist([+poi.lat, +poi.lng], point);
+        if (distance < nearestDistance) {
+          nearestDistance = distance;
+          nearestIndex = index;
+        }
+      });
+      allPois.push({
+        ...poi,
+        lat: +poi.lat,
+        lng: +poi.lng,
+        index: profileOffset + nearestIndex,
+        elevation: elevations[nearestIndex],
+        tripDay: day + 1,
+      });
+    });
+    if (allElevations.length)
+      boundaries.push({ index: allElevations.length, label: `Day ${day + 1}` });
+    for (let index = 1; index < elevations.length; index++) {
+      const change = elevations[index] - elevations[index - 1];
+      if (change > 2) ascent += change;
+      if (change < -2) descent -= change;
+    }
+    const sampleDistances = [0];
+    for (let index = 1; index < samples.length; index++)
+      sampleDistances.push(
+        sampleDistances[index - 1] + dist(samples[index - 1], samples[index]),
+      );
+    const routeDistance =
+      +trip.stages[day].distance_m || lineDist(routePoints) || 0;
+    const sampledDistance = sampleDistances.at(-1) || 0;
+    const distanceScale =
+      sampledDistance > 0 ? routeDistance / sampledDistance : 1;
+    allDistances.push(
+      ...sampleDistances.map(
+        (sampleDistance) => tripDistance + sampleDistance * distanceScale,
+      ),
+    );
+    tripDistance += routeDistance;
+    allPoints.push(...samples);
+    allElevations.push(...elevations);
+  }
+  if (loadToken !== tripLoadToken || tripView?.id !== trip.id) return;
+  ep = allPoints;
+  ev = allElevations;
+  tripProfileDistances = allDistances;
+  tripProfileBreaks = boundaries;
+  tripProfilePois = allPois;
+  resetProfileWindow();
+  profile();
+  const distance = trip.stages.reduce(
+    (total, stage) =>
+      total +
+      (+stage.distance_m || lineDist(savedRouteGeometry(stage.route)) || 0),
+    0,
+  );
+  updateTripStats(distance, ascent, descent);
+  if (trip.stages.length && allElevations.length < 2)
+    toast("No route geometry to chart for this group");
 }
 async function delRoute() {
   if (!id || !state || !confirm(`Delete ${state.name}?`)) return;
@@ -1474,7 +1943,7 @@ function gpx() {
           `<trkpt lat="${p[0]}" lon="${p[1]}"><ele>${ev[Math.round((i * (ev.length - 1)) / Math.max(1, g.length - 1))] || 0}</ele></trkpt>`,
       )
       .join("");
-  return `<?xml version="1.0"?><gpx version="1.1" creator="TrailForge 2.0.12" xmlns="http://www.topografix.com/GPX/1/1">${wps}<trk><name>${xml(state.name)}</name><trkseg>${trk}</trkseg></trk></gpx>`;
+  return `<?xml version="1.0"?><gpx version="1.1" creator="TrailForge 2.1.0" xmlns="http://www.topografix.com/GPX/1/1">${wps}<trk><name>${xml(state.name)}</name><trkseg>${trk}</trkseg></trk></gpx>`;
 }
 function kml() {
   let g = exportGeom(),

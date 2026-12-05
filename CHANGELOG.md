@@ -1,3 +1,8 @@
+# 2.1.0
+- Create a named group first, then add existing saved projects as ordered days.
+- Combined views show group routes, mileage, elevation profiles, and POIs from every day.
+- Days remain independently editable; removing a day or group keeps the saved projects.
+
 # 2.0.11
 - Added lz4 and z Overpass mirrors.
 - Added explicit natural=water, water=*, natural=lake, mountain_pass=yes, peak, and campsite queries.
