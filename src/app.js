@@ -1,1 +1,1503 @@
-const $=x=>document.getElementById(x),uid=()=>crypto.randomUUID();let map,cfg,state,id,h=[],f=[],lines=[],marks=[],geom=[],ep=[],ev=[],ctx,poiCtx,timer,eTimer,filter='all',lastPoiDiagnostics=null;const fresh=()=>({version:207,name:'New Hiking Route',description:'',region:'',category:'Day Hike',tags:[],favorite:false,completed:false,points:[],segments:[],waypoints:[],poiCache:{}}),P=x=>state?.points.find(p=>p.id===x),toast=t=>$('toast').textContent=t,esc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));async function init(){cfg=await tf.config();map=L.map('map',{keyboard:false}).setView([cfg.defaultLatitude,cfg.defaultLongitude],cfg.defaultZoom);L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',{maxZoom:17,attribution:'© OpenStreetMap; © OpenTopoMap'}).addTo(map);map.on('click',e=>{hide();if(state)addPoint(e.latlng,'smart')});map.on('contextmenu',menu);wire();empty();library()}function wire(){$('libraryToggle').onclick=toggle;$('libraryTab').onclick=toggle;$('new').onclick=newRoute;$('emptyNew').onclick=newRoute;$('emptyLibrary').onclick=()=>{$('library').classList.contains('collapsed')&&toggle()};$('print').onclick=report;$('gpx').onclick=()=>exportFile('gpx');$('kml').onclick=()=>exportFile('kml');$('earth').onclick=()=>state&&tf.earth(kml());$('search').onclick=search;$('placeSearch').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();search()}};$('libSearch').oninput=library;document.querySelectorAll('[data-filter]').forEach(b=>b.onclick=()=>{document.querySelectorAll('[data-filter]').forEach(x=>x.classList.remove('active'));b.classList.add('active');filter=b.dataset.filter;library()});['name','region','tags','description'].forEach(x=>$(x).oninput=()=>{meta();autosave()});$('category').onchange=()=>{meta();autosave()};$('favorite').onclick=()=>{state.favorite=!state.favorite;showMeta();autosave()};$('completed').onclick=()=>{state.completed=!state.completed;showMeta();autosave()};$('deleteRoute').onclick=delRoute;$('duplicate').onclick=dup;$('undo').onclick=undo;$('redo').onclick=redo;$('retry').onclick=()=>{state.segments.filter(x=>x.status==='unresolved').forEach(x=>x.status='pending');render()};$('clear').onclick=()=>{snap();state.points=[];state.segments=[];render();autosave()};$('manualHere').onclick=()=>{addPoint(ctx,'manual');hide()};$('poiHere').onclick=addPoi;$('poiEdit').onclick=()=>editPoi(poiCtx);$('poiConvert').onclick=()=>convertPoi(poiCtx);$('poiDelete').onclick=()=>deletePoi(poiCtx);$('refreshPois').onclick=discover;$('poiDiagnostics').onclick=()=>lastPoiDiagnostics?tf.openPoiDiagnostics(lastPoiDiagnostics):toast('Run Discover Nearby POIs first');$('profile').onclick=e=>{const poi=profilePoiAt(e);if(poi){map.setView([poi.lat,poi.lng],15);toast(`${poi.name} · ${poi.type}`)}};$('profile').onmousemove=e=>{$('profile').style.cursor=profilePoiAt(e)?'pointer':'crosshair'};document.addEventListener('click',e=>{if(!e.target.closest('#menu')&&!e.target.closest('#poiMenu'))hide()})}function toggle(){let c=$('library').classList.toggle('collapsed');$('libraryTab').textContent=c?'▶':'◀';$('libraryToggle').textContent=(c?'▶':'◀')+' Library';setTimeout(()=>map.invalidateSize(),200)}function empty(){state=null;id=null;$('empty').style.display='block';$('routeEditor').style.display='none';clearMap()}function newRoute(){state=fresh();id=null;h=[];f=[];$('empty').style.display='none';$('routeEditor').style.display='block';showMeta();render()}function menu(e){if(!state)return;L.DomEvent.preventDefault(e.originalEvent);ctx=e.latlng;$('poiName').value='';$('poiType').selectedIndex=0;let m=$('menu');m.style.left=e.originalEvent.clientX+'px';m.style.top=e.originalEvent.clientY+'px';m.style.display='block'}function hide(){$('menu').style.display='none';$('poiMenu').style.display='none'}function addPoi(){snap();state.waypoints.push({id:uid(),lat:ctx.lat,lng:ctx.lng,name:$('poiName').value.trim()||$('poiType').value,type:$('poiType').value,automatic:false});hide();render();autosave()}function addPoint(ll,policy){snap();let p={id:uid(),lat:ll.lat,lng:ll.lng};if(state.points.length){let a=state.points.at(-1),m=policy==='manual';state.segments.push({id:uid(),fromId:a.id,toId:p.id,policy,status:m?'complete':'pending',resolvedMode:m?'manual':null,geometry:[[a.lat,a.lng],[p.lat,p.lng]]})}state.points.push(p);render();autosave()}function snap(){h.push(JSON.stringify(state));if(h.length>60)h.shift();f=[]}function clearMap(){[...lines,...marks].forEach(x=>map.removeLayer(x));lines=[];marks=[]}async function render(){clearMap();state.points.forEach(p=>{let m=L.marker([p.lat,p.lng],{draggable:true}).addTo(map);m.on('dragend',()=>{snap();let q=m.getLatLng();p.lat=q.lat;p.lng=q.lng;state.segments.filter(s=>s.fromId===p.id||s.toId===p.id).forEach(reset);render();autosave()});m.on('click',e=>{L.DomEvent.stopPropagation(e);removePoint(p.id)});marks.push(m)});state.waypoints.forEach(w=>{let m=L.marker([w.lat,w.lng],{icon:L.divIcon({className:'poiLabel',html:esc(w.name)})}).addTo(map);m.on('contextmenu',e=>{L.DomEvent.preventDefault(e.originalEvent);poiCtx=w.id;let z=$('poiMenu');z.style.left=e.originalEvent.clientX+'px';z.style.top=e.originalEvent.clientY+'px';z.style.display='block'});marks.push(m)});draw();combine();await resolve();draw();combine();poiList();roadbook()}function reset(s){let a=P(s.fromId),b=P(s.toId);s.geometry=[[a.lat,a.lng],[b.lat,b.lng]];s.status=s.policy==='manual'?'complete':'pending';s.resolvedMode=s.policy==='manual'?'manual':null}function removePoint(pid){snap();let i=state.points.findIndex(p=>p.id===pid),a=state.points[i-1],b=state.points[i+1];state.segments=state.segments.filter(s=>s.fromId!==pid&&s.toId!==pid);state.points.splice(i,1);if(a&&b)state.segments.splice(i-1,0,{id:uid(),fromId:a.id,toId:b.id,policy:'smart',status:'pending',geometry:[[a.lat,a.lng],[b.lat,b.lng]]});render();autosave()}async function resolve(){for(let s of state.segments.filter(x=>x.status==='pending')){let a=P(s.fromId),b=P(s.toId);if(s.policy==='manual'){reset(s);continue}s.status='routing';let r=await tf.route([[a.lng,a.lat],[b.lng,b.lat]]);if(!r.ok){s.status=r.kind==='no-route'?'complete':'unresolved';s.resolvedMode=r.kind==='no-route'?'manual':null;continue}let g=(r.data.features?.[0]?.geometry?.coordinates||[]).map(x=>[x[1],x[0]]);if(!g.length||dist([b.lat,b.lng],g.at(-1))>cfg.smartRouting.maximumEndpointSnapMeters){s.status='complete';s.resolvedMode='manual'}else{s.geometry=g;s.status='complete';s.resolvedMode='trail'}}autosave()}function draw(){lines.forEach(x=>map.removeLayer(x));lines=[];state.segments.forEach(s=>{let bad=['pending','routing','unresolved'].includes(s.status),man=s.resolvedMode==='manual';lines.push(L.polyline(s.geometry,{color:bad?'#d28a00':man?'#7d3fb2':'#e65c2f',weight:bad||man?3:5,dashArray:bad?'2 7':man?'7 7':null}).addTo(map))})}function combine(){geom=[];state.segments.forEach(s=>{let g=s.geometry||[];if(geom.length)g=g.slice(1);geom.push(...g)});let d=lineDist(geom);state.distance_m=d;$('distance').textContent=(d/1609.344).toFixed(2)+' mi';$('summary').textContent=`${state.segments.filter(s=>s.resolvedMode==='trail').length} routed · ${state.segments.filter(s=>s.resolvedMode==='manual').length} off-trail`;clearTimeout(eTimer);if(geom.length>1)eTimer=setTimeout(elevation,600)}function dist(a,b){const R=6371000,r=x=>x*Math.PI/180,d1=r(b[0]-a[0]),d2=r(b[1]-a[1]);return 2*R*Math.asin(Math.sqrt(Math.sin(d1/2)**2+Math.cos(r(a[0]))*Math.cos(r(b[0]))*Math.sin(d2/2)**2))}function lineDist(g){let d=0;for(let i=1;i<g.length;i++)d+=dist(g[i-1],g[i]);return d}function dense(g,sp){if(!g.length)return[];let o=[g[0]];for(let i=1;i<g.length;i++){let a=g[i-1],b=g[i],n=Math.max(1,Math.ceil(dist(a,b)/sp));for(let j=1;j<=n;j++)o.push([a[0]+(b[0]-a[0])*j/n,a[1]+(b[1]-a[1])*j/n])}return o}async function elevation(){try{let x=dense(geom,cfg.elevation.sampleSpacingMeters);ep=x.length<=cfg.elevation.maximumSamples?x:Array.from({length:cfg.elevation.maximumSamples},(_,i)=>x[Math.round(i*(x.length-1)/(cfg.elevation.maximumSamples-1))]);let d=await tf.elevation(ep);ev=d.results.map(x=>+x.elevation);let up=0,dn=0;for(let i=1;i<ev.length;i++){let v=ev[i]-ev[i-1];if(v>2)up+=v;if(v<-2)dn-=v}state.gain_m=up;$('gain').textContent=Math.round(up*3.28084)+' ft';$('loss').textContent=Math.round(dn*3.28084)+' ft';profile();roadbook();autosave()}catch{toast('Elevation unavailable')}}function poiSymbol(type){return type==='Pass'?'▲':type==='Lake'?'●':type==='Summit'?'◆':type==='Camp'?'■':type==='Water'?'●':'•'}function profile(){let c=$('profile'),x=c.getContext('2d'),d=devicePixelRatio||1,w=c.clientWidth,h=c.clientHeight;c.width=w*d;c.height=h*d;x.scale(d,d);x.clearRect(0,0,w,h);if(ev.length<2)return;let lo=Math.min(...ev),hi=Math.max(...ev),range=hi-lo||1,padTop=28,padBottom=10;x.beginPath();ev.forEach((v,i)=>{let px=i/(ev.length-1)*w,py=h-padBottom-(v-lo)/range*(h-padTop-padBottom);i?x.lineTo(px,py):x.moveTo(px,py)});x.lineTo(w,h);x.lineTo(0,h);x.closePath();x.fillStyle='#c8ddc9';x.fill();x.beginPath();ev.forEach((v,i)=>{let px=i/(ev.length-1)*w,py=h-padBottom-(v-lo)/range*(h-padTop-padBottom);i?x.lineTo(px,py):x.moveTo(px,py)});x.strokeStyle='#256c4a';x.lineWidth=2;x.stroke();x.font='10px Segoe UI';x.textBaseline='bottom';(state?.waypoints||[]).forEach((poi,order)=>{let n=nearest(poi),idx=n.index??0,px=idx/(ev.length-1)*w,py=h-padBottom-(n.elevation-lo)/range*(h-padTop-padBottom),label=poi.name||poi.type||'POI';x.fillStyle=poi.automatic?'#d28a00':'#e65c2f';x.beginPath();x.arc(px,py,4,0,Math.PI*2);x.fill();x.strokeStyle='#173c2c';x.beginPath();x.moveTo(px,py-5);x.lineTo(px,Math.max(12,py-18-(order%2)*10));x.stroke();x.fillStyle='#173c2c';x.fillText(`${poiSymbol(poi.type)} ${label}`,Math.min(w-110,Math.max(2,px+4)),Math.max(12,py-19-(order%2)*10))})}function profilePoiAt(e){if(!state?.waypoints?.length||!ev.length)return null;let r=$('profile').getBoundingClientRect(),mx=e.clientX-r.left,best=null,bd=14;for(const poi of state.waypoints){let n=nearest(poi),px=(n.index??0)/(ev.length-1)*r.width,d=Math.abs(px-mx);if(d<bd){best=poi;bd=d}}return best}function nearest(w){let bi=0,bd=1e99,c=0,bc=0;for(let i=0;i<ep.length;i++){let d=dist([w.lat,w.lng],ep[i]);if(d<bd){bd=d;bi=i;bc=c}if(i<ep.length-1)c+=dist(ep[i],ep[i+1])}return{distance:bc,elevation:ev[bi]||0,offset:bd,index:bi}}function roadbook(){let a=state.waypoints.map(w=>({...w,...nearest(w)})).sort((a,b)=>a.distance-b.distance);$('roadbook').innerHTML=a.map(w=>`<div class=road><b>${(w.distance/1609.344).toFixed(1)}</b><span>${esc(w.name)} · ${esc(w.type)}</span><span>${Math.round(w.elevation*3.28084)} ft</span></div>`).join('')}function poiList(){$('poiList').innerHTML=state.waypoints.map(w=>`<div class=poiRow><span><b>${esc(w.name)}</b> · ${esc(w.type)}${w.automatic?' · auto':' · manual'}</span><button data-edit="${w.id}">Edit</button>${w.automatic?`<button data-convert="${w.id}">Manual</button>`:''}<button data-del="${w.id}">Delete</button></div>`).join('');document.querySelectorAll('[data-edit]').forEach(b=>b.onclick=()=>editPoi(b.dataset.edit));document.querySelectorAll('[data-convert]').forEach(b=>b.onclick=()=>convertPoi(b.dataset.convert));document.querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>deletePoi(b.dataset.del))}function editPoi(pid){let w=state.waypoints.find(x=>x.id===pid),n=prompt('POI name',w.name);if(n===null)return;let t=prompt('POI type',w.type);if(t===null)return;w.name=n||w.name;w.type=t||w.type;w.automatic=false;render();autosave()}function deletePoi(pid){let w=state.waypoints.find(x=>x.id===pid);if(!w||!confirm(`Delete ${w.name}?`))return;state.waypoints=state.waypoints.filter(x=>x.id!==pid);hide();render();autosave()}function convertPoi(pid){const w=state.waypoints.find(x=>x.id===pid);if(!w)return;w.automatic=false;delete w.osmId;hide();render();autosave();toast('POI converted to manual')}function hasKeyword(text,words){return(words||[]).some(word=>new RegExp(`(^|[^a-z])${String(word).replace(/[.*+?^${}()|[\]\\]/g,'\\$&')}([^a-z]|$)`,'i').test(text))}function classify(x){const text=[x.name,x.tags?.searchTerm,x.osmClass,x.osmType,x.displayName].filter(Boolean).join(' '),groups=cfg.automaticPoi.keywordGroups||{};if(hasKeyword(text,groups.Pass||['pass','saddle','gap','col']))return'Pass';if(hasKeyword(text,groups.Lake||['lake','pond','reservoir','lagoon'])||x.tags?.natural==='water'||x.tags?.water)return'Lake';if(hasKeyword(text,groups.Summit||['peak','summit','mountain','mount'])||x.tags?.natural==='peak')return'Summit';if(hasKeyword(text,groups.Camp||['camp','campground','shelter']))return'Camp';if(hasKeyword(text,groups.Water||['spring','drinking water']))return'Water';return'Custom'}function poiRouteSamples(){if(!geom.length)return[];const spacing=cfg.automaticPoi.corridorSampleMeters||1200,out=[geom[0]];let acc=0;for(let i=1;i<geom.length;i++){acc+=dist(geom[i-1],geom[i]);if(acc>=spacing){out.push(geom[i]);acc=0}}const last=geom.at(-1);if(out.at(-1)!==last)out.push(last);return out}async function discover(){if(!geom.length)return;const ys=geom.map(x=>x[0]),xs=geom.map(x=>x[1]),pad=cfg.automaticPoi.searchPaddingDegrees||.02;$('poiStatus').textContent='Discovering named geographic features…';const r=await tf.pois({bbox:[Math.min(...ys)-pad,Math.min(...xs)-pad,Math.max(...ys)+pad,Math.max(...xs)+pad],samples:poiRouteSamples()}),accepted=[],rejected=[];for(const x of r.items){const type=classify(x);if(type==='Custom')continue;const near=nearest({lat:x.lat,lng:x.lng}),limit=(cfg.automaticPoi.acceptanceYards[type]||150)*.9144;if(near.offset>limit){rejected.push(`${x.name} (${type}) ${Math.round(near.offset/.9144)} yd`);continue}if(state.waypoints.some(w=>w.osmId===x.osmId||w.name.toLowerCase()===x.name.toLowerCase()))continue;state.waypoints.push({id:uid(),lat:x.lat,lng:x.lng,name:x.name,type,automatic:true,osmId:x.osmId});accepted.push(x.name)}lastPoiDiagnostics={provider:r.provider,diagnostics:r.diagnostics,candidates:r.items.length,accepted:accepted.length,rejected:rejected.length,rawNames:r.rawNames,rejectedNames:rejected,searchTerms:cfg.automaticPoi.searchTerms,acceptanceYards:cfg.automaticPoi.acceptanceYards,overpassMirrors:cfg.automaticPoi.overpassMirrors,corridorRadiusMeters:cfg.automaticPoi.corridorRadiusMeters,corridorSampleMeters:cfg.automaticPoi.corridorSampleMeters};$('poiStatus').textContent=`${accepted.length} added from ${r.items.length} named candidates · Diagnostics available`;if(accepted.length){render();autosave()}}function meta(){state.name=$('name').value||'Untitled';state.region=$('region').value;state.category=$('category').value;state.description=$('description').value;state.tags=$('tags').value.split(',').map(x=>x.trim()).filter(Boolean)}function showMeta(){$('name').value=state.name;$('region').value=state.region;$('category').value=state.category;$('description').value=state.description;$('tags').value=state.tags.join(', ');$('favorite').textContent=state.favorite?'★ Favorite':'☆ Favorite';$('completed').textContent=state.completed?'Completed':'Mark completed'}function autosave(){if(!state)return;clearTimeout(timer);timer=setTimeout(save,700)}async function save(){meta();let r=await tf.save({id,...state,route:state,distance_m:state.distance_m||0,gain_m:state.gain_m||0});id=r.id;$('saved').textContent='Saved automatically';library()}async function library(){let a=await tf.list({search:$('libSearch').value,filter});$('routes').innerHTML=a.map(r=>`<div class="route ${r.id===id?'selected':''}" data-id="${r.id}"><b>${esc(r.name)}</b><small>${(r.distance_m/1609.344).toFixed(1)} mi</small></div>`).join('');document.querySelectorAll('.route').forEach(x=>x.onclick=()=>openRoute(x.dataset.id))}async function openRoute(x){let r=await tf.get(x);id=x;state=r.route;state.waypoints=state.waypoints||[];Object.assign(state,{name:r.name,description:r.description,region:r.region,category:r.category||'Day Hike',tags:r.tags,favorite:!!r.favorite,completed:!!r.completed});$('empty').style.display='none';$('routeEditor').style.display='block';showMeta();await render();if(geom.length)map.fitBounds(L.latLngBounds(geom),{padding:[35,35]})}async function delRoute(){if(id&&confirm(`Delete ${state.name}?`)){await tf.remove(id);empty();library()}}async function dup(){if(id)openRoute(await tf.duplicate(id))}function undo(){if(h.length){f.push(JSON.stringify(state));state=JSON.parse(h.pop());render();autosave()}}function redo(){if(f.length){h.push(JSON.stringify(state));state=JSON.parse(f.pop());render();autosave()}}async function search(){let q=$('placeSearch').value.trim();if(!q)return;let a=await tf.search(q);$('results').innerHTML=a.map(x=>`<div class=result data-y="${x.lat}" data-x="${x.lon}">${esc(x.display_name)}</div>`).join('');document.querySelectorAll('.result').forEach(x=>x.onclick=()=>map.setView([+x.dataset.y,+x.dataset.x],14))}function hide(){$('menu').style.display='none';$('poiMenu').style.display='none'}async function report(){if(!state||!geom.length)return;map.fitBounds(L.latLngBounds(geom),{padding:[55,55]});await new Promise(r=>setTimeout(r,1500));let rect=$('map').getBoundingClientRect(),rows=state.waypoints.map(w=>({...w,...nearest(w)})).sort((a,b)=>a.distance-b.distance).map(w=>`<div class=road><span>${(w.distance/1609.344).toFixed(1)} mi</span><b>${esc(w.name)}</b><span>${esc(w.type)}</span><span>${Math.round(w.elevation*3.28084)} ft</span></div>`).join(''),r=await tf.report({mapRect:{x:Math.round(rect.x),y:Math.round(rect.y),width:Math.round(rect.width),height:Math.round(rect.height)},profileData:$('profile').toDataURL(),title:esc(state.name),description:esc(state.description),stats:`<div><b>Distance</b><br>${(state.distance_m/1609.344).toFixed(2)} mi</div><div><b>Gain</b><br>${$('gain').textContent}</div><div><b>Loss</b><br>${$('loss').textContent}</div>`,roadbook:rows});if(!r.ok)toast('Print preview failed: '+r.message)}function exportGeom(){let o=[];state.segments.forEach(s=>{let g=s.resolvedMode==='manual'?dense(s.geometry,25):s.geometry;if(o.length)g=g.slice(1);o.push(...g)});return o}function xml(s){return esc(s).replace(/&#39;/g,'&apos;')}function gpx(){let g=exportGeom(),wps=state.waypoints.map(w=>`<wpt lat="${w.lat}" lon="${w.lng}"><name>${xml(w.name)}</name><type>${xml(w.type)}</type></wpt>`).join(''),trk=g.map((p,i)=>`<trkpt lat="${p[0]}" lon="${p[1]}"><ele>${ev[Math.round(i*(ev.length-1)/Math.max(1,g.length-1))]||0}</ele></trkpt>`).join('');return `<?xml version="1.0"?><gpx version="1.1" creator="TrailForge 2.0.11" xmlns="http://www.topografix.com/GPX/1/1">${wps}<trk><name>${xml(state.name)}</name><trkseg>${trk}</trkseg></trk></gpx>`}function kml(){let g=exportGeom(),wps=state.waypoints.map(w=>`<Placemark><name>${xml(w.name)}</name><description>${xml(w.type)}</description><Point><coordinates>${w.lng},${w.lat},0</coordinates></Point></Placemark>`).join(''),coords=g.map((p,i)=>`${p[1]},${p[0]},${ev[Math.round(i*(ev.length-1)/Math.max(1,g.length-1))]||0}`).join(' ');return `<?xml version="1.0"?><kml xmlns="http://www.opengis.net/kml/2.2"><Document>${wps}<Placemark><LineString><tessellate>1</tessellate><coordinates>${coords}</coordinates></LineString></Placemark></Document></kml>`}async function exportFile(t){if(!state||!geom.length)return;await tf.export({content:t==='gpx'?gpx():kml(),defaultName:`${state.name.replace(/[^a-z0-9]+/gi,'-')}.${t}`,type:t})}init().catch(e=>toast(e.message));
+const $ = (x) => document.getElementById(x),
+  uid = () => crypto.randomUUID();
+let map,
+  cfg,
+  state,
+  id,
+  h = [],
+  f = [],
+  lines = [],
+  marks = [],
+  geom = [],
+  ep = [],
+  ev = [],
+  ctx,
+  poiCtx,
+  timer,
+  eTimer,
+  filter = "all",
+  lastPoiDiagnostics = null,
+  profileWindowStart = 0,
+  profileWindowSize = 0,
+  profileDrag = null,
+  profilePoiMarkers = [],
+  elevationRequestToken = 0,
+  deletingRouteId = null;
+const fresh = () => ({
+    version: 207,
+    name: "New Hiking Route",
+    description: "",
+    region: "",
+    category: "Day Hike",
+    tags: [],
+    favorite: false,
+    completed: false,
+    points: [],
+    segments: [],
+    waypoints: [],
+    poiCache: {},
+  }),
+  P = (x) => state?.points.find((p) => p.id === x),
+  toast = (t) => ($("toast").textContent = t),
+  esc = (s) =>
+    String(s || "").replace(
+      /[&<>"']/g,
+      (c) =>
+        ({
+          "&": "&amp;",
+          "<": "&lt;",
+          ">": "&gt;",
+          '"': "&quot;",
+          "'": "&#39;",
+        })[c],
+    );
+async function init() {
+  cfg = await tf.config();
+  map = L.map("map", { keyboard: false }).setView(
+    [cfg.defaultLatitude, cfg.defaultLongitude],
+    cfg.defaultZoom,
+  );
+  L.tileLayer("https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png", {
+    maxZoom: 17,
+    attribution: "© OpenStreetMap; © OpenTopoMap",
+  }).addTo(map);
+  map.on("click", (e) => {
+    hide();
+    if (state) addPoint(e.latlng, "smart");
+  });
+  map.on("contextmenu", menu);
+  wire();
+  empty();
+  library();
+}
+function wire() {
+  $("libraryToggle").onclick = toggle;
+  $("libraryTab").onclick = toggle;
+  $("new").onclick = newRoute;
+  $("emptyNew").onclick = newRoute;
+  $("emptyLibrary").onclick = () => {
+    $("library").classList.contains("collapsed") && toggle();
+  };
+  $("print").onclick = report;
+  $("gpx").onclick = () => exportFile("gpx");
+  $("kml").onclick = () => exportFile("kml");
+  $("earth").onclick = () => state && tf.earth(kml());
+  $("search").onclick = search;
+  $("placeSearch").onkeydown = (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      search();
+    }
+  };
+  $("libSearch").oninput = library;
+  document.querySelectorAll("[data-filter]").forEach(
+    (b) =>
+      (b.onclick = () => {
+        document
+          .querySelectorAll("[data-filter]")
+          .forEach((x) => x.classList.remove("active"));
+        b.classList.add("active");
+        filter = b.dataset.filter;
+        library();
+      }),
+  );
+  ["name", "region", "tags", "description"].forEach(
+    (x) =>
+      ($(x).oninput = () => {
+        meta();
+        autosave();
+      }),
+  );
+  $("category").onchange = () => {
+    meta();
+    autosave();
+  };
+  $("favorite").onclick = () => {
+    state.favorite = !state.favorite;
+    showMeta();
+    autosave();
+  };
+  $("completed").onclick = () => {
+    state.completed = !state.completed;
+    showMeta();
+    autosave();
+  };
+  $("deleteRoute").onclick = delRoute;
+  $("duplicate").onclick = dup;
+  $("undo").onclick = undo;
+  $("redo").onclick = redo;
+  $("retry").onclick = () => {
+    state.segments
+      .filter((x) => x.status === "unresolved")
+      .forEach((x) => (x.status = "pending"));
+    render();
+  };
+  $("clear").onclick = () => {
+    snap();
+    state.points = [];
+    state.segments = [];
+    render();
+    autosave();
+  };
+  $("manualHere").onclick = () => {
+    addPoint(ctx, "manual");
+    hide();
+  };
+  $("poiHere").onclick = addPoi;
+  $("poiEdit").onclick = () => editPoi(poiCtx);
+  $("poiConvert").onclick = () => convertPoi(poiCtx);
+  $("poiDelete").onclick = () => deletePoi(poiCtx);
+  $("refreshPois").onclick = discover;
+  $("poiDiagnostics").onclick = () =>
+    lastPoiDiagnostics
+      ? tf.openPoiDiagnostics(lastPoiDiagnostics)
+      : toast("Run Discover Nearby POIs first");
+  $("roadbook").onclick = (e) => focusRoadbookPoi(e.target);
+  $("roadbook").onkeydown = (e) => {
+    if (e.key === "Enter" || e.key === " ")
+      if (focusRoadbookPoi(e.target)) e.preventDefault();
+  };
+  $("profile").onclick = (e) => {
+    const poi = profilePoiAt(e);
+    if (poi) focusPoi(poi);
+  };
+  $("profile").onmousemove = (e) => {
+    $("profile").style.cursor = profileDrag
+      ? "grabbing"
+      : profilePoiAt(e)
+        ? "pointer"
+        : "grab";
+  };
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest("#menu") && !e.target.closest("#poiMenu")) hide();
+  });
+  setupProfilePanSlider();
+}
+function toggle() {
+  let c = $("library").classList.toggle("collapsed");
+  $("libraryTab").textContent = c ? "▶" : "◀";
+  $("libraryToggle").textContent = (c ? "▶" : "◀") + " Library";
+  setTimeout(() => map.invalidateSize(), 200);
+}
+function empty() {
+  clearTimeout(timer);
+  timer = null;
+  state = null;
+  id = null;
+  clearElevationProfile();
+  $("empty").style.display = "block";
+  $("routeEditor").style.display = "none";
+  clearMap();
+}
+function newRoute() {
+  state = fresh();
+  id = null;
+  h = [];
+  f = [];
+  clearElevationProfile();
+  $("empty").style.display = "none";
+  $("routeEditor").style.display = "block";
+  showMeta();
+  render();
+}
+function clearElevationProfile() {
+  elevationRequestToken++;
+  ep = [];
+  ev = [];
+  profileWindowStart = 0;
+  profileWindowSize = 0;
+  profileDrag = null;
+  $("gain").textContent = "--";
+  $("loss").textContent = "--";
+  profile();
+}
+function menu(e) {
+  if (!state) return;
+  L.DomEvent.preventDefault(e.originalEvent);
+  ctx = e.latlng;
+  $("poiName").value = "";
+  $("poiType").selectedIndex = 0;
+  let m = $("menu");
+  m.style.left = e.originalEvent.clientX + "px";
+  m.style.top = e.originalEvent.clientY + "px";
+  m.style.display = "block";
+}
+function hide() {
+  $("menu").style.display = "none";
+  $("poiMenu").style.display = "none";
+}
+function addPoi() {
+  const candidates = routePlacements(ctx);
+  let placement = candidates[0] || null;
+  if (placement) {
+    const alternatives = candidates
+      .filter((candidate) => candidate.offset <= placement.offset + 15)
+      .filter(
+        (candidate, index, matches) =>
+          matches.findIndex(
+            (match) =>
+              Math.abs(match.routeDistance - candidate.routeDistance) <= 15,
+          ) === index,
+      );
+    if (alternatives.length > 1) {
+      const options = alternatives
+        .map(
+          (candidate, index) =>
+            `${index + 1}. Leg ${candidate.segmentIndex + 1} · ${(
+              candidate.routeDistance / 1609.344
+            ).toFixed(1)} mi`,
+        )
+        .join("\n");
+      const choice = prompt(
+        `This location matches multiple route visits. Choose the intended leg:\n${options}`,
+        "1",
+      );
+      if (choice === null) return;
+      const selectedIndex = Number(choice) - 1;
+      if (
+        !Number.isInteger(selectedIndex) ||
+        selectedIndex < 0 ||
+        selectedIndex >= alternatives.length
+      ) {
+        toast("Enter a valid visit number to add this POI");
+        return;
+      }
+      placement = alternatives[selectedIndex];
+    }
+  }
+  snap();
+  state.waypoints.push({
+    id: uid(),
+    lat: ctx.lat,
+    lng: ctx.lng,
+    name: $("poiName").value.trim() || $("poiType").value,
+    type: $("poiType").value,
+    automatic: false,
+    ...(placement
+      ? {
+          routePosition: {
+            segmentId: placement.segmentId,
+            fraction: placement.fraction,
+          },
+        }
+      : {}),
+  });
+  hide();
+  render();
+  autosave();
+}
+function routePlacements(ll) {
+  let routeOffset = 0;
+  const candidates = [];
+  state.segments.forEach((segment, segmentIndex) => {
+    const geometry = segment.geometry || [];
+    const segmentLength = lineDist(geometry);
+    let segmentOffset = 0;
+    if (segmentLength > 0 && geometry.length) {
+      candidates.push({
+        segmentId: segment.id,
+        segmentIndex,
+        fraction: 0,
+        routeDistance: routeOffset,
+        offset: dist([ll.lat, ll.lng], geometry[0]),
+      });
+    }
+    for (let i = 1; i < geometry.length; i++) {
+      const a = geometry[i - 1],
+        b = geometry[i],
+        latScale = 111320,
+        lngScale = 111320 * Math.cos((ll.lat * Math.PI) / 180),
+        ax = (a[1] - ll.lng) * lngScale,
+        ay = (a[0] - ll.lat) * latScale,
+        bx = (b[1] - ll.lng) * lngScale,
+        by = (b[0] - ll.lat) * latScale,
+        dx = bx - ax,
+        dy = by - ay,
+        t = clamp(-(ax * dx + ay * dy) / (dx * dx + dy * dy || 1), 0, 1),
+        point = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t],
+        offset = dist([ll.lat, ll.lng], point),
+        along = segmentOffset + dist(a, point);
+      if (segmentLength > 0) {
+        candidates.push({
+          segmentId: segment.id,
+          segmentIndex,
+          fraction: clamp(along / segmentLength, 0, 1),
+          routeDistance: routeOffset + along,
+          offset,
+        });
+      }
+      segmentOffset += dist(a, b);
+      if (segmentLength > 0) {
+        candidates.push({
+          segmentId: segment.id,
+          segmentIndex,
+          fraction: clamp(segmentOffset / segmentLength, 0, 1),
+          routeDistance: routeOffset + segmentOffset,
+          offset: dist([ll.lat, ll.lng], b),
+        });
+      }
+    }
+    routeOffset += segmentLength;
+  });
+  return distinctRouteVisits(candidates).sort(
+    (a, b) => a.offset - b.offset || a.routeDistance - b.routeDistance,
+  );
+}
+function distinctRouteVisits(candidates) {
+  const ordered = candidates
+    .slice()
+    .sort((a, b) => a.routeDistance - b.routeDistance);
+  const unique = [];
+  let visitStart = -Infinity;
+  for (const candidate of ordered) {
+    const previous = unique.at(-1);
+    if (previous && candidate.routeDistance - visitStart <= 15) {
+      if (candidate.offset < previous.offset)
+        unique[unique.length - 1] = candidate;
+      continue;
+    }
+    unique.push(candidate);
+    visitStart = candidate.routeDistance;
+  }
+
+  const minima = [];
+  for (let start = 0; start < unique.length; ) {
+    let end = start,
+      closest = unique[start],
+      closestIndex = start;
+    while (
+      end + 1 < unique.length &&
+      Math.abs(unique[end + 1].offset - unique[start].offset) <= 3
+    ) {
+      end++;
+      if (unique[end].offset < closest.offset) {
+        closest = unique[end];
+        closestIndex = end;
+      }
+    }
+    const before = start ? unique[start - 1].offset : Infinity,
+      after = end + 1 < unique.length ? unique[end + 1].offset : Infinity;
+    if (closest.offset <= before && closest.offset <= after)
+      minima.push({ placement: closest, index: closestIndex });
+    start = end + 1;
+  }
+
+  const visits = [];
+  for (const candidate of minima) {
+    const previous = visits.at(-1);
+    if (previous) {
+      const gap =
+        candidate.placement.routeDistance - previous.placement.routeDistance;
+      let ridge = Math.max(
+        previous.placement.offset,
+        candidate.placement.offset,
+      );
+      for (let i = previous.index + 1; i < candidate.index; i++)
+        ridge = Math.max(ridge, unique[i].offset);
+      if (
+        gap < 1609.344 ||
+        ridge -
+          Math.max(previous.placement.offset, candidate.placement.offset) <
+          15
+      ) {
+        if (candidate.placement.offset < previous.placement.offset)
+          visits[visits.length - 1] = candidate;
+        continue;
+      }
+    }
+    visits.push(candidate);
+  }
+  return visits.map((visit) => visit.placement);
+}
+function addPoint(ll, policy) {
+  snap();
+  let p = { id: uid(), lat: ll.lat, lng: ll.lng };
+  if (state.points.length) {
+    let a = state.points.at(-1),
+      m = policy === "manual";
+    state.segments.push({
+      id: uid(),
+      fromId: a.id,
+      toId: p.id,
+      policy,
+      status: m ? "complete" : "pending",
+      resolvedMode: m ? "manual" : null,
+      geometry: [
+        [a.lat, a.lng],
+        [p.lat, p.lng],
+      ],
+    });
+  }
+  state.points.push(p);
+  render();
+  autosave();
+}
+function snap() {
+  h.push(JSON.stringify(state));
+  if (h.length > 60) h.shift();
+  f = [];
+}
+function clearMap() {
+  [...lines, ...marks].forEach((x) => map.removeLayer(x));
+  lines = [];
+  marks = [];
+}
+async function render() {
+  clearMap();
+  state.points.forEach((p) => {
+    let m = L.marker([p.lat, p.lng], { draggable: true }).addTo(map);
+    m.on("dragend", () => {
+      snap();
+      let q = m.getLatLng();
+      p.lat = q.lat;
+      p.lng = q.lng;
+      state.segments
+        .filter((s) => s.fromId === p.id || s.toId === p.id)
+        .forEach(reset);
+      render();
+      autosave();
+    });
+    m.on("click", (e) => {
+      L.DomEvent.stopPropagation(e);
+      removePoint(p.id);
+    });
+    marks.push(m);
+  });
+  state.waypoints.forEach((w) => {
+    let m = L.marker([w.lat, w.lng], {
+      icon: L.divIcon({ className: "poiLabel", html: esc(w.name) }),
+    }).addTo(map);
+    m.on("contextmenu", (e) => {
+      L.DomEvent.preventDefault(e.originalEvent);
+      poiCtx = w.id;
+      let z = $("poiMenu");
+      z.style.left = e.originalEvent.clientX + "px";
+      z.style.top = e.originalEvent.clientY + "px";
+      z.style.display = "block";
+    });
+    marks.push(m);
+  });
+  draw();
+  combine();
+  await resolve();
+  draw();
+  combine();
+  poiList();
+  roadbook();
+}
+function reset(s) {
+  let a = P(s.fromId),
+    b = P(s.toId);
+  s.geometry = [
+    [a.lat, a.lng],
+    [b.lat, b.lng],
+  ];
+  s.status = s.policy === "manual" ? "complete" : "pending";
+  s.resolvedMode = s.policy === "manual" ? "manual" : null;
+}
+function removePoint(pid) {
+  snap();
+  let i = state.points.findIndex((p) => p.id === pid),
+    a = state.points[i - 1],
+    b = state.points[i + 1];
+  state.segments = state.segments.filter(
+    (s) => s.fromId !== pid && s.toId !== pid,
+  );
+  state.points.splice(i, 1);
+  if (a && b)
+    state.segments.splice(i - 1, 0, {
+      id: uid(),
+      fromId: a.id,
+      toId: b.id,
+      policy: "smart",
+      status: "pending",
+      geometry: [
+        [a.lat, a.lng],
+        [b.lat, b.lng],
+      ],
+    });
+  render();
+  autosave();
+}
+async function resolve() {
+  const pendingSegments = state.segments.filter((x) => x.status === "pending");
+  if (!pendingSegments.length) return;
+
+  for (let s of pendingSegments) {
+    let a = P(s.fromId),
+      b = P(s.toId);
+    if (s.policy === "manual") {
+      reset(s);
+      continue;
+    }
+    s.status = "routing";
+    let r = await tf.route([
+      [a.lng, a.lat],
+      [b.lng, b.lat],
+    ]);
+    if (!r.ok) {
+      s.status = r.kind === "no-route" ? "complete" : "unresolved";
+      s.resolvedMode = r.kind === "no-route" ? "manual" : null;
+      toast(r.message || "Automatic routing failed");
+      continue;
+    }
+    let g = (r.data.features?.[0]?.geometry?.coordinates || []).map((x) => [
+      x[1],
+      x[0],
+    ]);
+    if (
+      !g.length ||
+      dist([b.lat, b.lng], g.at(-1)) >
+        cfg.smartRouting.maximumEndpointSnapMeters
+    ) {
+      s.status = "complete";
+      s.resolvedMode = "manual";
+      toast("No usable trail route was returned; using an off-trail segment");
+    } else {
+      s.geometry = g;
+      s.status = "complete";
+      s.resolvedMode = "trail";
+    }
+  }
+  autosave();
+}
+function draw() {
+  lines.forEach((x) => map.removeLayer(x));
+  lines = [];
+  state.segments.forEach((s) => {
+    let bad = ["pending", "routing", "unresolved"].includes(s.status),
+      man = s.resolvedMode === "manual";
+    lines.push(
+      L.polyline(s.geometry, {
+        color: bad ? "#d28a00" : man ? "#7d3fb2" : "#e65c2f",
+        weight: bad || man ? 3 : 5,
+        dashArray: bad ? "2 7" : man ? "7 7" : null,
+      }).addTo(map),
+    );
+  });
+}
+function combine() {
+  geom = [];
+  state.segments.forEach((s) => {
+    let g = s.geometry || [];
+    if (geom.length) g = g.slice(1);
+    geom.push(...g);
+  });
+  let d = lineDist(geom);
+  state.distance_m = d;
+  $("distance").textContent = (d / 1609.344).toFixed(2) + " mi";
+  $("summary").textContent =
+    `${state.segments.filter((s) => s.resolvedMode === "trail").length} routed · ${state.segments.filter((s) => s.resolvedMode === "manual").length} off-trail`;
+  clearTimeout(eTimer);
+  if (geom.length > 1) eTimer = setTimeout(elevation, 600);
+}
+function dist(a, b) {
+  const R = 6371000,
+    r = (x) => (x * Math.PI) / 180,
+    d1 = r(b[0] - a[0]),
+    d2 = r(b[1] - a[1]);
+  return (
+    2 *
+    R *
+    Math.asin(
+      Math.sqrt(
+        Math.sin(d1 / 2) ** 2 +
+          Math.cos(r(a[0])) * Math.cos(r(b[0])) * Math.sin(d2 / 2) ** 2,
+      ),
+    )
+  );
+}
+function lineDist(g) {
+  let d = 0;
+  for (let i = 1; i < g.length; i++) d += dist(g[i - 1], g[i]);
+  return d;
+}
+function dense(g, sp) {
+  if (!g.length) return [];
+  let o = [g[0]];
+  for (let i = 1; i < g.length; i++) {
+    let a = g[i - 1],
+      b = g[i],
+      n = Math.max(1, Math.ceil(dist(a, b) / sp));
+    for (let j = 1; j <= n; j++)
+      o.push([a[0] + ((b[0] - a[0]) * j) / n, a[1] + ((b[1] - a[1]) * j) / n]);
+  }
+  return o;
+}
+async function elevation() {
+  const requestToken = ++elevationRequestToken;
+  const routeState = state;
+  const routeGeometry = geom;
+  try {
+    let x = dense(geom, cfg.elevation.sampleSpacingMeters);
+    const samples =
+      x.length <= cfg.elevation.maximumSamples
+        ? x
+        : Array.from(
+            { length: cfg.elevation.maximumSamples },
+            (_, i) =>
+              x[
+                Math.round(
+                  (i * (x.length - 1)) / (cfg.elevation.maximumSamples - 1),
+                )
+              ],
+          );
+    let d = await tf.elevation(samples);
+    if (
+      requestToken !== elevationRequestToken ||
+      state !== routeState ||
+      geom !== routeGeometry
+    )
+      return;
+    ep = samples;
+    ev = d.results.map((x) => +x.elevation);
+    resetProfileWindow();
+    let up = 0,
+      dn = 0;
+    for (let i = 1; i < ev.length; i++) {
+      let v = ev[i] - ev[i - 1];
+      if (v > 2) up += v;
+      if (v < -2) dn -= v;
+    }
+    state.gain_m = up;
+    $("gain").textContent = Math.round(up * 3.28084) + " ft";
+    $("loss").textContent = Math.round(dn * 3.28084) + " ft";
+    profile();
+    roadbook();
+    autosave();
+  } catch {
+    if (requestToken === elevationRequestToken && state === routeState)
+      toast("Elevation unavailable");
+  }
+}
+function poiSymbol(type) {
+  return type === "Pass"
+    ? "▲"
+    : type === "Lake"
+      ? "●"
+      : type === "Summit"
+        ? "◆"
+        : type === "Camp"
+          ? "■"
+          : type === "Water"
+            ? "●"
+            : "•";
+}
+function focusPoi(poi) {
+  map.setView([poi.lat, poi.lng], 15);
+  toast(`${poi.name} · ${poi.type}`);
+}
+function focusRoadbookPoi(target) {
+  const row = target.closest(".road[data-poi-id]");
+  if (!row || !state) return false;
+  const poi = state.waypoints.find((waypoint) => waypoint.id === row.dataset.poiId);
+  if (!poi) return false;
+  focusPoi(poi);
+  return true;
+}
+function clamp(value, min, max) {
+  return Math.min(Math.max(value, min), max);
+}
+function getProfileWindow() {
+  const total = ev.length;
+  if (total < 2) return { start: 0, end: 0, size: 0 };
+  const size = profileWindowSize || total;
+  const boundedSize = clamp(size, 2, total);
+  const start = clamp(profileWindowStart, 0, total - boundedSize);
+  return { start, end: start + boundedSize - 1, size: boundedSize };
+}
+function setupProfilePanSlider() {
+  const pane = $("profilePane");
+  const canvas = $("profile");
+  const hint = document.createElement("small");
+  hint.textContent = "Mouse wheel: zoom · Drag chart or slider: pan left/right";
+
+  const slider = document.createElement("input");
+  slider.id = "profilePan";
+  slider.type = "range";
+  slider.min = "0";
+  slider.max = "0";
+  slider.value = "0";
+  slider.disabled = true;
+  slider.setAttribute("aria-label", "Pan elevation profile left or right");
+  slider.title = "Slide left or right to pan the zoomed elevation profile";
+  slider.style.width = "100%";
+  slider.style.height = "16px";
+  slider.style.margin = "0";
+  slider.style.padding = "0";
+  slider.style.accentColor = "#256c4a";
+
+  pane.style.display = "grid";
+  pane.style.gridTemplateRows = "auto minmax(0, 1fr) auto 16px";
+  pane.style.gap = "1px";
+  canvas.style.height = "100%";
+  canvas.style.minHeight = "0";
+  canvas.style.touchAction = "none";
+  canvas.style.cursor = "grab";
+  hint.style.fontSize = "10px";
+  hint.style.lineHeight = "12px";
+  pane.append(hint, slider);
+
+  slider.oninput = () => {
+    profileWindowSize = getProfileWindow().size;
+    profileWindowStart = Number(slider.value);
+    profile();
+  };
+}
+function syncProfilePanSlider(start, size) {
+  const slider = $("profilePan");
+  if (!slider) return;
+
+  const maxStart = Math.max(0, ev.length - size);
+  slider.max = String(maxStart);
+  slider.value = String(clamp(start, 0, maxStart));
+  slider.disabled = maxStart === 0;
+}
+function resetProfileWindow() {
+  profileWindowStart = 0;
+  profileWindowSize = ev.length || 0;
+}
+function profile() {
+  let c = $("profile"),
+    x = c.getContext("2d"),
+    d = devicePixelRatio || 1,
+    w = c.clientWidth,
+    h = c.clientHeight;
+  const pixelWidth = Math.round(w * d);
+  const pixelHeight = Math.round(h * d);
+  if (c.width !== pixelWidth) c.width = pixelWidth;
+  if (c.height !== pixelHeight) c.height = pixelHeight;
+  x.setTransform(d, 0, 0, d, 0, 0);
+  x.clearRect(0, 0, w, h);
+  if (ev.length < 2) {
+    profilePoiMarkers = [];
+    syncProfilePanSlider(0, 0);
+    return;
+  }
+  const { start, end, size } = getProfileWindow();
+  syncProfilePanSlider(start, size);
+  const visible = ev.slice(start, end + 1);
+  const lo = Math.min(...visible),
+    hi = Math.max(...visible),
+    range = hi - lo || 1,
+    padTop = 28,
+    padBottom = 10;
+  x.beginPath();
+  visible.forEach((v, i) => {
+    let px = (i / (Math.max(1, size - 1))) * w,
+      py = h - padBottom - ((v - lo) / range) * (h - padTop - padBottom);
+    i ? x.lineTo(px, py) : x.moveTo(px, py);
+  });
+  x.lineTo(w, h);
+  x.lineTo(0, h);
+  x.closePath();
+  x.fillStyle = "#c8ddc9";
+  x.fill();
+  x.beginPath();
+  visible.forEach((v, i) => {
+    let px = (i / (Math.max(1, size - 1))) * w,
+      py = h - padBottom - ((v - lo) / range) * (h - padTop - padBottom);
+    i ? x.lineTo(px, py) : x.moveTo(px, py);
+  });
+  x.strokeStyle = "#256c4a";
+  x.lineWidth = 2;
+  x.stroke();
+  x.font = "10px Segoe UI";
+  const visiblePois = waypointsByProfileOrder()
+    .map((poi) => {
+      const index = poi.index ?? 0;
+      if (index < start || index > end) return null;
+
+      return {
+        poi,
+        x: ((index - start) / Math.max(1, size - 1)) * w,
+        y:
+          h -
+          padBottom -
+          ((poi.elevation - lo) / range) * (h - padTop - padBottom),
+        label: `${poiSymbol(poi.type)} ${poi.name || poi.type || "POI"}`,
+      };
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.x - b.x);
+  profilePoiMarkers = visiblePois;
+
+  visiblePois.forEach(({ poi, x: px, y: py }) => {
+    x.fillStyle = poi.automatic ? "#d28a00" : "#e65c2f";
+    x.beginPath();
+    x.arc(px, py, 4, 0, Math.PI * 2);
+    x.fill();
+  });
+
+  const labelLanes = [12, 24, 36, 48].flatMap((offset) => [
+    { y: offset, baseline: "bottom" },
+    { y: h - offset, baseline: "top" },
+  ]);
+  const occupiedLanes = labelLanes.map(() => []);
+  const maxTextWidth = Math.max(0, w - 8);
+
+  visiblePois.forEach((poi, index) => {
+    const textWidth = Math.min(x.measureText(poi.label).width, maxTextWidth);
+    const maxLabelX = Math.max(4, w - textWidth - 4);
+    const preferredX = clamp(poi.x - textWidth / 2, 4, maxLabelX);
+    const positions = [];
+
+    for (let offset = 0; offset <= w; offset += 8) {
+      positions.push(clamp(preferredX + offset, 4, maxLabelX));
+      if (offset) positions.push(clamp(preferredX - offset, 4, maxLabelX));
+    }
+
+    const laneOrder =
+      index % 2 === 0
+        ? [0, 1, 2, 3, 4, 5, 6, 7]
+        : [1, 0, 3, 2, 5, 4, 7, 6];
+    let placement = null;
+
+    for (const laneIndex of laneOrder) {
+      for (const labelX of positions) {
+        const labelRight = labelX + textWidth;
+        const hasOverlap = occupiedLanes[laneIndex].some(
+          ([left, right]) => labelX < right + 4 && labelRight + 4 > left,
+        );
+        if (hasOverlap) continue;
+
+        occupiedLanes[laneIndex].push([labelX, labelRight]);
+        placement = { lane: labelLanes[laneIndex], x: labelX };
+        break;
+      }
+      if (placement) break;
+    }
+
+    if (!placement) return;
+
+    const anchorX = clamp(poi.x, placement.x, placement.x + textWidth);
+    const connectorY =
+      placement.lane.baseline === "bottom"
+        ? placement.lane.y + 2
+        : placement.lane.y - 2;
+    x.strokeStyle = "#173c2c";
+    x.lineWidth = 1;
+    x.beginPath();
+    x.moveTo(poi.x, poi.y);
+    x.lineTo(anchorX, connectorY);
+    x.stroke();
+
+    x.fillStyle = "#173c2c";
+    x.textBaseline = placement.lane.baseline;
+    x.fillText(poi.label, placement.x, placement.lane.y, maxTextWidth);
+  });
+  c.onwheel = (e) => {
+    if (ev.length < 2) return;
+    e.preventDefault();
+    const total = ev.length;
+    const current = getProfileWindow();
+    const zoomFactor = e.deltaY < 0 ? 0.82 : 1.18;
+    const nextSize = clamp(
+      Math.round(current.size * zoomFactor),
+      2,
+      total,
+    );
+    const xRatio = clamp(e.offsetX / c.clientWidth, 0, 1);
+    const anchor = current.start + xRatio * (current.size - 1);
+    const nextStart = clamp(
+      Math.round(anchor - xRatio * (nextSize - 1)),
+      0,
+      total - nextSize,
+    );
+    profileWindowStart = nextStart;
+    profileWindowSize = nextSize;
+    profile();
+  };
+  c.onpointerdown = (e) => {
+    if (ev.length < 2) return;
+    profileDrag = {
+      x: e.clientX,
+      start: profileWindowStart,
+      size: getProfileWindow().size,
+    };
+    c.setPointerCapture?.(e.pointerId);
+    c.style.cursor = "grabbing";
+  };
+  c.onpointermove = (e) => {
+    if (!profileDrag || ev.length < 2) return;
+    const dx = e.clientX - profileDrag.x;
+    const shift = Math.round((dx / c.clientWidth) * profileDrag.size);
+    const total = ev.length;
+    const maxStart = total - profileDrag.size;
+    profileWindowStart = clamp(profileDrag.start - shift, 0, maxStart);
+    profileWindowSize = profileDrag.size;
+    profile();
+  };
+  const endPan = () => {
+    profileDrag = null;
+    c.style.cursor = "grab";
+  };
+  c.onpointerup = endPan;
+  c.onpointercancel = endPan;
+  c.onlostpointercapture = endPan;
+}
+function profilePoiAt(e) {
+  if (!state?.waypoints?.length || !ev.length) return null;
+  let r = $("profile").getBoundingClientRect(),
+    mx = e.clientX - r.left,
+    best = null,
+    bd = 14;
+  for (const marker of profilePoiMarkers) {
+    const d = Math.abs(marker.x - mx);
+    if (d < bd) {
+      best = marker.poi;
+      bd = d;
+    }
+  }
+  return best;
+}
+function nearest(w) {
+  if (w.routePosition) {
+    const segmentIndex = state.segments.findIndex(
+      (segment) => segment.id === w.routePosition.segmentId,
+    );
+    if (segmentIndex >= 0) {
+      let distance = 0;
+      for (let i = 0; i < segmentIndex; i++)
+        distance += lineDist(state.segments[i].geometry || []);
+      const segmentLength = lineDist(
+        state.segments[segmentIndex].geometry || [],
+      );
+      distance += clamp(w.routePosition.fraction, 0, 1) * segmentLength;
+      const routeLength = lineDist(geom),
+        profileLength = lineDist(ep),
+        target = routeLength ? (distance / routeLength) * profileLength : 0;
+      let profileDistance = 0,
+        index = 0;
+      for (let i = 1; i < ep.length; i++) {
+        const nextDistance = profileDistance + dist(ep[i - 1], ep[i]);
+        if (
+          Math.abs(nextDistance - target) < Math.abs(profileDistance - target)
+        )
+          index = i;
+        profileDistance = nextDistance;
+      }
+      return {
+        distance,
+        elevation: ev[index] || 0,
+        offset: ep[index] ? dist([w.lat, w.lng], ep[index]) : 0,
+        index,
+      };
+    }
+  }
+  let bi = 0,
+    bd = 1e99,
+    c = 0,
+    bc = 0;
+  for (let i = 0; i < ep.length; i++) {
+    let d = dist([w.lat, w.lng], ep[i]);
+    if (d < bd) {
+      bd = d;
+      bi = i;
+      bc = c;
+    }
+    if (i < ep.length - 1) c += dist(ep[i], ep[i + 1]);
+  }
+  const placement = routePlacements({ lat: w.lat, lng: w.lng })[0];
+  return {
+    distance: placement?.routeDistance ?? bc,
+    elevation: ev[bi] || 0,
+    offset: placement?.offset ?? bd,
+    index: bi,
+  };
+}
+function waypointsByProfileOrder() {
+  return state.waypoints
+    .flatMap((waypoint, order) =>
+      waypointOccurrences(waypoint).map((occurrence) => ({
+        ...occurrence,
+        order,
+      })),
+    )
+    .sort(
+      (a, b) =>
+        a.distance - b.distance || a.index - b.index || a.order - b.order,
+    );
+}
+function waypointOccurrences(waypoint) {
+  let positions = [waypoint];
+  if (waypoint.automatic && !waypoint.routePosition) {
+    const limit =
+      (cfg.automaticPoi.acceptanceYards[waypoint.type] || 150) * 0.9144;
+    const visits = routePlacements(waypoint).filter(
+      (candidate) => candidate.offset <= limit,
+    );
+    if (visits.length) {
+      positions = visits.map((visit) => ({
+        ...waypoint,
+        routePosition: {
+          segmentId: visit.segmentId,
+          fraction: visit.fraction,
+        },
+      }));
+    }
+  }
+  return positions.map((position) => ({
+    ...position,
+    ...nearest(position),
+  }));
+}
+function roadbook() {
+  $("roadbook").innerHTML = waypointsByProfileOrder()
+    .map(
+      (w) =>
+        `<div class=road data-poi-id="${esc(w.id)}" role="button" tabindex="0" aria-label="Show ${esc(w.name)} on map"><b>${(w.distance / 1609.344).toFixed(1)}</b><span>${esc(w.name)} · ${esc(w.type)}</span><span>${Math.round(w.elevation * 3.28084)} ft</span></div>`,
+    )
+    .join("");
+}
+function poiList() {
+  $("poiList").innerHTML = "";
+}
+function editPoi(pid) {
+  let w = state.waypoints.find((x) => x.id === pid),
+    n = prompt("POI name", w.name);
+  if (n === null) return;
+  let t = prompt("POI type", w.type);
+  if (t === null) return;
+  w.name = n || w.name;
+  w.type = t || w.type;
+  w.automatic = false;
+  render();
+  autosave();
+}
+function deletePoi(pid) {
+  let w = state.waypoints.find((x) => x.id === pid);
+  if (!w || !confirm(`Delete ${w.name}?`)) return;
+  state.waypoints = state.waypoints.filter((x) => x.id !== pid);
+  hide();
+  render();
+  autosave();
+}
+function convertPoi(pid) {
+  const w = state.waypoints.find((x) => x.id === pid);
+  if (!w) return;
+  w.automatic = false;
+  delete w.osmId;
+  hide();
+  render();
+  autosave();
+  toast("POI converted to manual");
+}
+function hasKeyword(text, words) {
+  return (words || []).some((word) =>
+    new RegExp(
+      `(^|[^a-z])${String(word).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^a-z]|$)`,
+      "i",
+    ).test(text),
+  );
+}
+function isSignpost(x) {
+  const values = [
+    x.name,
+    x.tags?.information,
+    x.tags?.highway,
+    x.tags?.man_made,
+    x.osmClass,
+    x.osmType,
+    x.tags?.type,
+  ];
+  return values.some((value) =>
+    /\b(?:guidepost|signpost)\b/i.test(String(value || "")),
+  );
+}
+function classify(x) {
+  if (isSignpost(x)) return "Custom";
+  const text = [
+      x.name,
+      x.tags?.searchTerm,
+      x.osmClass,
+      x.osmType,
+      x.displayName,
+    ]
+      .filter(Boolean)
+      .join(" "),
+    groups = cfg.automaticPoi.keywordGroups || {},
+    campWords = [
+      ...(groups.Camp || [
+      "camp",
+      "campground",
+      "shelter",
+      ]),
+      "cabin",
+      "cabins",
+      "hut",
+      "huts",
+    ],
+    summitWords = (groups.Summit || ["peak", "summit"]).filter(
+      (word) => !["mountain", "mount"].includes(String(word).toLowerCase()),
+    );
+  if (hasKeyword(text, campWords)) return "Camp";
+  if (hasKeyword(text, groups.Pass || ["pass", "saddle", "gap", "col"]))
+    return "Pass";
+  if (
+    hasKeyword(text, groups.Lake || ["lake", "pond", "reservoir", "lagoon"]) ||
+    x.tags?.natural === "water" ||
+    x.tags?.water
+  )
+    return "Lake";
+  if (
+    hasKeyword(
+      text,
+      summitWords,
+    ) ||
+    x.tags?.natural === "peak"
+  )
+    return "Summit";
+  if (hasKeyword(text, groups.Water || ["spring", "drinking water"]))
+    return "Water";
+  return "Custom";
+}
+function poiRouteSamples() {
+  if (!geom.length) return [];
+  const spacing = cfg.automaticPoi.corridorSampleMeters || 1200,
+    out = [geom[0]];
+  let acc = 0;
+  for (let i = 1; i < geom.length; i++) {
+    acc += dist(geom[i - 1], geom[i]);
+    if (acc >= spacing) {
+      out.push(geom[i]);
+      acc = 0;
+    }
+  }
+  const last = geom.at(-1);
+  if (out.at(-1) !== last) out.push(last);
+  return out;
+}
+async function discover() {
+  if (!geom.length) return;
+  const ys = geom.map((x) => x[0]),
+    xs = geom.map((x) => x[1]),
+    pad = cfg.automaticPoi.searchPaddingDegrees || 0.02;
+  $("poiStatus").textContent = "Discovering named geographic features…";
+  const r = await tf.pois({
+      bbox: [
+        Math.min(...ys) - pad,
+        Math.min(...xs) - pad,
+        Math.max(...ys) + pad,
+        Math.max(...xs) + pad,
+      ],
+      samples: poiRouteSamples(),
+    }),
+    accepted = [],
+    updated = [],
+    removed = [],
+    rejected = [];
+  for (const x of r.items) {
+    const type = classify(x);
+    const name = x.name.toLowerCase(),
+      manualMatch = state.waypoints.some(
+        (w) =>
+          !w.automatic &&
+          (w.osmId === x.osmId || w.name.toLowerCase() === name),
+      );
+    if (manualMatch) continue;
+    let existingIndex = state.waypoints.findIndex(
+      (w) => w.automatic && w.osmId === x.osmId,
+    );
+    if (existingIndex < 0)
+      existingIndex = state.waypoints.findIndex(
+        (w) => w.automatic && w.name.toLowerCase() === name,
+      );
+    if (type === "Custom") {
+      if (existingIndex >= 0) {
+        removed.push(state.waypoints[existingIndex].name);
+        state.waypoints.splice(existingIndex, 1);
+      }
+      continue;
+    }
+    const near = nearest({ lat: x.lat, lng: x.lng }),
+      limit = (cfg.automaticPoi.acceptanceYards[type] || 150) * 0.9144;
+    if (near.offset > limit) {
+      rejected.push(
+        `${x.name} (${type}) ${Math.round(near.offset / 0.9144)} yd`,
+      );
+      if (existingIndex >= 0) {
+        removed.push(state.waypoints[existingIndex].name);
+        state.waypoints.splice(existingIndex, 1);
+      }
+      continue;
+    }
+    if (existingIndex >= 0) {
+      const existing = state.waypoints[existingIndex];
+      if (
+        existing.name !== x.name ||
+        existing.type !== type ||
+        existing.lat !== x.lat ||
+        existing.lng !== x.lng ||
+        existing.osmId !== x.osmId
+      ) {
+        Object.assign(existing, {
+          lat: x.lat,
+          lng: x.lng,
+          name: x.name,
+          type,
+          osmId: x.osmId,
+        });
+        updated.push(x.name);
+      }
+      continue;
+    }
+    state.waypoints.push({
+      id: uid(),
+      lat: x.lat,
+      lng: x.lng,
+      name: x.name,
+      type,
+      automatic: true,
+      osmId: x.osmId,
+    });
+    accepted.push(x.name);
+  }
+  lastPoiDiagnostics = {
+    provider: r.provider,
+    diagnostics: r.diagnostics,
+    candidates: r.items.length,
+    accepted: accepted.length,
+    updated: updated.length,
+    removed: removed.length,
+    rejected: rejected.length,
+    rawNames: r.rawNames,
+    rejectedNames: rejected,
+    searchTerms: cfg.automaticPoi.searchTerms,
+    acceptanceYards: cfg.automaticPoi.acceptanceYards,
+    overpassMirrors: cfg.automaticPoi.overpassMirrors,
+    corridorRadiusMeters: cfg.automaticPoi.corridorRadiusMeters,
+    corridorSampleMeters: cfg.automaticPoi.corridorSampleMeters,
+  };
+  $("poiStatus").textContent =
+    `${accepted.length} added, ${updated.length} updated, ${removed.length} removed from ${r.items.length} named candidates · Diagnostics available`;
+  if (accepted.length || updated.length || removed.length) {
+    render();
+    autosave();
+  }
+}
+function meta() {
+  state.name = $("name").value || "Untitled";
+  state.region = $("region").value;
+  state.category = $("category").value;
+  state.description = $("description").value;
+  state.tags = $("tags")
+    .value.split(",")
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
+function showMeta() {
+  $("name").value = state.name;
+  $("region").value = state.region;
+  $("category").value = state.category;
+  $("description").value = state.description;
+  $("tags").value = state.tags.join(", ");
+  $("favorite").textContent = state.favorite ? "★ Favorite" : "☆ Favorite";
+  $("completed").textContent = state.completed ? "Completed" : "Mark completed";
+}
+function autosave() {
+  if (!state || (deletingRouteId !== null && id === deletingRouteId)) return;
+  clearTimeout(timer);
+  timer = setTimeout(save, 700);
+}
+async function save() {
+  if (!state || (deletingRouteId !== null && id === deletingRouteId)) return;
+  const savedState = state;
+  const savedId = id;
+  meta();
+  let r = await tf.save({
+    id: savedId,
+    ...savedState,
+    route: savedState,
+    distance_m: savedState.distance_m || 0,
+    gain_m: savedState.gain_m || 0,
+  });
+  if (
+    state !== savedState ||
+    id !== savedId ||
+    (deletingRouteId !== null && deletingRouteId === savedId)
+  )
+    return;
+  id = r.id;
+  $("saved").textContent = "Saved automatically";
+  library();
+}
+async function library() {
+  let a = await tf.list({ search: $("libSearch").value, filter });
+  $("routes").innerHTML = a
+    .map(
+      (r) =>
+        `<div class="route ${r.id === id ? "selected" : ""}" data-id="${r.id}"><b>${esc(r.name)}</b><small>${(r.distance_m / 1609.344).toFixed(1)} mi</small></div>`,
+    )
+    .join("");
+  document
+    .querySelectorAll(".route")
+    .forEach((x) => (x.onclick = () => openRoute(x.dataset.id)));
+}
+async function openRoute(x) {
+  let r = await tf.get(x);
+  id = x;
+  state = r.route;
+  state.waypoints = state.waypoints || [];
+  Object.assign(state, {
+    name: r.name,
+    description: r.description,
+    region: r.region,
+    category: r.category || "Day Hike",
+    tags: r.tags,
+    favorite: !!r.favorite,
+    completed: !!r.completed,
+  });
+  $("empty").style.display = "none";
+  $("routeEditor").style.display = "block";
+  showMeta();
+  await render();
+  if (geom.length) map.fitBounds(L.latLngBounds(geom), { padding: [35, 35] });
+}
+async function delRoute() {
+  if (!id || !state || !confirm(`Delete ${state.name}?`)) return;
+
+  const routeId = id;
+  deletingRouteId = routeId;
+  clearTimeout(timer);
+  timer = null;
+
+  try {
+    await tf.remove(routeId);
+    if (id === routeId) empty();
+    await library();
+    toast("Route deleted");
+  } catch (e) {
+    toast(`Could not delete route: ${e.message}`);
+  } finally {
+    if (deletingRouteId === routeId) deletingRouteId = null;
+  }
+}
+async function dup() {
+  if (id) openRoute(await tf.duplicate(id));
+}
+function undo() {
+  if (h.length) {
+    f.push(JSON.stringify(state));
+    state = JSON.parse(h.pop());
+    render();
+    autosave();
+  }
+}
+function redo() {
+  if (f.length) {
+    h.push(JSON.stringify(state));
+    state = JSON.parse(f.pop());
+    render();
+    autosave();
+  }
+}
+async function search() {
+  let q = $("placeSearch").value.trim();
+  if (!q) return;
+  let a = await tf.search(q);
+  $("results").innerHTML = a
+    .map(
+      (x) =>
+        `<div class=result data-y="${x.lat}" data-x="${x.lon}">${esc(x.display_name)}</div>`,
+    )
+    .join("");
+  document
+    .querySelectorAll(".result")
+    .forEach(
+      (x) => (x.onclick = () => map.setView([+x.dataset.y, +x.dataset.x], 14)),
+    );
+}
+function hide() {
+  $("menu").style.display = "none";
+  $("poiMenu").style.display = "none";
+}
+async function report() {
+  if (!state || !geom.length) return;
+  map.fitBounds(L.latLngBounds(geom), { padding: [55, 55] });
+  await new Promise((r) => setTimeout(r, 1500));
+  const previousWindow = {
+    start: profileWindowStart,
+    size: profileWindowSize,
+  };
+  resetProfileWindow();
+  profile();
+  const profileData = $("profile").toDataURL();
+  profileWindowStart = previousWindow.start;
+  profileWindowSize = previousWindow.size;
+  profile();
+  let rect = $("map").getBoundingClientRect(),
+    rows = waypointsByProfileOrder()
+      .map(
+        (w) =>
+          `<div class=road><span>${(w.distance / 1609.344).toFixed(1)} mi</span><b>${esc(w.name)}</b><span>${esc(w.type)}</span><span>${Math.round(w.elevation * 3.28084)} ft</span></div>`,
+      )
+      .join(""),
+    r = await tf.report({
+      mapRect: {
+        x: Math.round(rect.x),
+        y: Math.round(rect.y),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      },
+      profileData,
+      title: esc(state.name),
+      description: esc(state.description),
+      stats: `<div><b>Distance</b><br>${(state.distance_m / 1609.344).toFixed(2)} mi</div><div><b>Gain</b><br>${$("gain").textContent}</div><div><b>Loss</b><br>${$("loss").textContent}</div>`,
+      roadbook: rows,
+    });
+  if (!r.ok) toast("Print preview failed: " + r.message);
+}
+function exportGeom() {
+  let o = [];
+  state.segments.forEach((s) => {
+    let g = s.resolvedMode === "manual" ? dense(s.geometry, 25) : s.geometry;
+    if (o.length) g = g.slice(1);
+    o.push(...g);
+  });
+  return o;
+}
+function xml(s) {
+  return esc(s).replace(/&#39;/g, "&apos;");
+}
+function gpx() {
+  let g = exportGeom(),
+    wps = state.waypoints
+      .map(
+        (w) =>
+          `<wpt lat="${w.lat}" lon="${w.lng}"><name>${xml(w.name)}</name><type>${xml(w.type)}</type></wpt>`,
+      )
+      .join(""),
+    trk = g
+      .map(
+        (p, i) =>
+          `<trkpt lat="${p[0]}" lon="${p[1]}"><ele>${ev[Math.round((i * (ev.length - 1)) / Math.max(1, g.length - 1))] || 0}</ele></trkpt>`,
+      )
+      .join("");
+  return `<?xml version="1.0"?><gpx version="1.1" creator="TrailForge 2.0.12" xmlns="http://www.topografix.com/GPX/1/1">${wps}<trk><name>${xml(state.name)}</name><trkseg>${trk}</trkseg></trk></gpx>`;
+}
+function kml() {
+  let g = exportGeom(),
+    wps = state.waypoints
+      .map(
+        (w) =>
+          `<Placemark><name>${xml(w.name)}</name><description>${xml(w.type)}</description><Point><coordinates>${w.lng},${w.lat},0</coordinates></Point></Placemark>`,
+      )
+      .join(""),
+    coords = g
+      .map(
+        (p, i) =>
+          `${p[1]},${p[0]},${ev[Math.round((i * (ev.length - 1)) / Math.max(1, g.length - 1))] || 0}`,
+      )
+      .join(" ");
+  return `<?xml version="1.0"?><kml xmlns="http://www.opengis.net/kml/2.2"><Document>${wps}<Placemark><LineString><tessellate>1</tessellate><coordinates>${coords}</coordinates></LineString></Placemark></Document></kml>`;
+}
+async function exportFile(t) {
+  if (!state || !geom.length) return;
+  await tf.export({
+    content: t === "gpx" ? gpx() : kml(),
+    defaultName: `${state.name.replace(/[^a-z0-9]+/gi, "-")}.${t}`,
+    type: t,
+  });
+}
+init().catch((e) => toast(e.message));
