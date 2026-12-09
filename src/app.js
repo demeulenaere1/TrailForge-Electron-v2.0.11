@@ -24,6 +24,8 @@ let map,
   elevationRequestToken = 0,
   deletingRouteId = null,
   tripView = null,
+  tripDraft = null,
+  tripSaveInProgress = false,
   tripPanel = null,
   tripProfileBreaks = [],
   tripProfileDistances = [],
@@ -365,10 +367,10 @@ function addPoi() {
   render();
   autosave();
 }
-function routePlacements(ll) {
+function routePlacements(ll, segments = state.segments) {
   let routeOffset = 0;
   const candidates = [];
-  state.segments.forEach((segment, segmentIndex) => {
+  segments.forEach((segment, segmentIndex) => {
     const geometry = segment.geometry || [];
     const segmentLength = lineDist(geometry);
     let segmentOffset = 0;
@@ -1143,6 +1145,66 @@ function waypointsByProfileOrder() {
         a.distance - b.distance || a.index - b.index || a.order - b.order,
     );
 }
+function savedRouteWaypointDistance(waypoint, route) {
+  const segments = Array.isArray(route?.segments) ? route.segments : [];
+  const routeSegments =
+    segments.length > 0
+      ? segments
+      : [{ id: "saved-route", geometry: savedRouteGeometry(route) }];
+  const position = waypoint.routePosition;
+  if (position) {
+    const segmentIndex = routeSegments.findIndex(
+      (segment) => segment.id === position.segmentId,
+    );
+    if (segmentIndex >= 0) {
+      return (
+        routeSegments
+          .slice(0, segmentIndex)
+          .reduce(
+            (distance, segment) =>
+              distance + lineDist(segment.geometry || []),
+            0,
+          ) +
+        clamp(position.fraction, 0, 1) *
+          lineDist(routeSegments[segmentIndex].geometry || [])
+      );
+    }
+  }
+  const placement = routePlacements(
+    { lat: +waypoint.lat, lng: +waypoint.lng },
+    routeSegments,
+  )[0];
+  return placement?.routeDistance ?? 0;
+}
+function savedRouteWaypointOccurrences(waypoint, route) {
+  let positions = [waypoint];
+  if (waypoint.automatic && !waypoint.routePosition) {
+    const limit =
+      (cfg.automaticPoi.acceptanceYards[waypoint.type] || 150) * 0.9144;
+    const segments =
+      Array.isArray(route?.segments) && route.segments.length
+        ? route.segments
+        : [{ id: "saved-route", geometry: savedRouteGeometry(route) }];
+    const visits = routePlacements(
+      { lat: +waypoint.lat, lng: +waypoint.lng },
+      segments,
+    ).filter((candidate) => candidate.offset <= limit);
+    if (visits.length) {
+      positions = visits.map((visit) => ({
+        ...waypoint,
+        routePosition: {
+          segmentId: visit.segmentId,
+          fraction: visit.fraction,
+        },
+      }));
+    }
+  }
+  return positions.map((position, occurrenceOrder) => ({
+    waypoint: position,
+    distance: savedRouteWaypointDistance(position, route),
+    occurrenceOrder,
+  }));
+}
 function waypointOccurrences(waypoint) {
   let positions = [waypoint];
   if (waypoint.automatic && !waypoint.routePosition) {
@@ -1509,6 +1571,11 @@ async function openTrip(tripId) {
       return;
     }
     tripView = trip;
+    tripDraft = {
+      name: trip.name,
+      routeIds: trip.stages.map((stage) => stage.id),
+      addedRoutes: {},
+    };
     state = { waypoints: [] };
     id = null;
     clearElevationProfile();
@@ -1586,37 +1653,64 @@ function drawTripMap() {
     map.fitBounds(L.latLngBounds(allPoints), { padding: [35, 35] });
 }
 async function renderTripPanel() {
-  if (!tripView) return;
+  if (!tripView || !tripDraft) return;
   const tripId = tripView.id;
   const routes = await tf.list({ search: "", filter: "all" });
-  if (!tripView || tripView.id !== tripId) return;
-  const stageIds = new Set(tripView.stages.map((stage) => stage.id));
-  const tripPois = tripView.stages.flatMap((stage, stageIndex) =>
-    (stage.route?.waypoints || []).map((poi, poiIndex) => ({
-      stageIndex,
-      poiIndex,
-      poi,
-    })),
+  if (!tripView || !tripDraft || tripView.id !== tripId) return;
+  const stageIds = new Set(tripDraft.routeIds);
+  const stagesById = new Map(
+    tripView.stages.map((stage) => [stage.id, stage]),
+  );
+  const tripStages = tripDraft.routeIds.map((routeId) => {
+    return stagesById.get(routeId) || tripDraft.addedRoutes[routeId] || null;
+  }).filter(Boolean);
+  const tripPois = tripStages.flatMap((stage, stageIndex) =>
+    (stage.route?.waypoints || []).flatMap((poi, poiIndex) =>
+      savedRouteWaypointOccurrences(poi, stage.route).map(
+        ({ waypoint, distance, occurrenceOrder }) => ({
+          stageIndex,
+          poiIndex,
+          poi: waypoint,
+          distance,
+          occurrenceOrder,
+        }),
+      ),
+    ),
+  ).sort(
+    (a, b) =>
+      a.stageIndex - b.stageIndex ||
+      a.distance - b.distance ||
+      a.poiIndex - b.poiIndex ||
+      a.occurrenceOrder - b.occurrenceOrder,
   );
   tripPanel.innerHTML = `
-    <h2>Group</h2>
-    <div class="row"><input id="tripNameInput" value="${esc(tripView.name)}" aria-label="Group name"><button id="tripSaveName">Save</button></div>
-    <p class="hint">Add existing saved projects as days. Each remains independently editable.</p>
+    <div id="tripEditControls">
+      <h2>Group</h2>
+      <div class="row"><input id="tripNameInput" value="${esc(tripDraft.name)}" aria-label="Group name"><button id="tripSaveName">Save</button></div>
+      <div class="row"><select id="tripAddSelect" aria-label="Select saved project to add"><option value="">Select a saved project to add…</option>${routes
+        .filter((route) => !stageIds.has(route.id))
+        .map(
+          (route) =>
+            `<option value="${esc(route.id)}">${esc(route.name)}</option>`,
+        )
+        .join("")}</select></div>
+      <p class="hint">Add existing saved projects as days. Changes are not saved until you select Save.</p>
+    </div>
     <div class="stats tripStats">
       <div>Distance<strong id="tripDistance">--</strong></div>
       <div>Ascent<strong id="tripGain">--</strong></div>
       <div>Descent<strong id="tripLoss">--</strong></div>
     </div>
     <h3>Days</h3>
-    <div id="tripStages">${tripView.stages
+    <div id="tripStages">${tripStages
       .map(
         (stage, index) => `
           <div class="tripStage">
-            <div><b>Day ${index + 1}: ${esc(stage.name)}</b><small>${((+stage.distance_m || lineDist(savedRouteGeometry(stage.route))) / 1609.344).toFixed(2)} mi</small></div>
+            <div class="tripStageInfo"><b>Day ${index + 1}: ${esc(stage.name)}</b><small>${((+stage.distance_m || lineDist(savedRouteGeometry(stage.route))) / 1609.344).toFixed(2)} mi</small></div>
             <div class="row">
-              <button data-trip-open="${esc(stage.id)}">Edit project</button>
+              <button data-trip-open="${esc(stage.id)}" title="Edit project">Edit</button>
               <button data-trip-up="${index}" ${index === 0 ? "disabled" : ""} aria-label="Move day up">↑</button>
-              <button data-trip-down="${index}" ${index === tripView.stages.length - 1 ? "disabled" : ""} aria-label="Move day down">↓</button>
+              <button data-trip-down="${index}" ${index === tripStages.length - 1 ? "disabled" : ""} aria-label="Move day down">↓</button>
               <button data-trip-remove="${esc(stage.id)}">Remove</button>
             </div>
           </div>`,
@@ -1632,29 +1726,58 @@ async function renderTripPanel() {
           </div>`,
       )
       .join("") : '<p class="hint">No saved POIs in this group yet.</p>'}</div>
-    <div class="row"><select id="tripAddSelect" aria-label="Select saved project to add"><option value="">Add saved project…</option>${routes
-      .filter((route) => !stageIds.has(route.id))
+    <h3>Remove days from group</h3>
+    <select id="tripRemoveSelect" multiple size="${Math.min(Math.max(tripStages.length, 2), 5)}" aria-label="Select days to remove">${tripStages
       .map(
-        (route) =>
-          `<option value="${esc(route.id)}">${esc(route.name)}</option>`,
+        (stage, index) =>
+          `<option value="${esc(stage.id)}">Day ${index + 1}: ${esc(stage.name)}</option>`,
       )
-      .join("")}</select><button id="tripAddButton">Add day</button></div>
+      .join("")}</select>
+    <div class="row"><button id="tripRemoveButton" ${tripStages.length ? "" : "disabled"}>Remove selected days</button></div>
+    <p class="hint">Ctrl-click or Shift-click to select multiple days. Saved projects remain in your library.</p>
     <div class="row"><button id="tripDeleteButton">Delete group</button><button id="tripBackButton">Route library</button></div>`;
+  $("tripSaveName").disabled = tripSaveInProgress;
+  $("tripAddSelect").disabled = tripSaveInProgress;
+  $("tripRemoveSelect").disabled = tripSaveInProgress || !tripStages.length;
+  $("tripRemoveButton").disabled = tripSaveInProgress || !tripStages.length;
+  $("tripNameInput").oninput = (event) => {
+    tripDraft.name = event.target.value;
+  };
   $("tripSaveName").onclick = () => persistTripChanges();
   $("tripNameInput").onkeydown = (event) => {
     if (event.key === "Enter") persistTripChanges();
   };
-  $("tripAddButton").onclick = () => {
+  $("tripAddSelect").onchange = async () => {
     const routeId = $("tripAddSelect").value;
-    if (routeId)
-      persistTripChanges([...tripView.stages.map((stage) => stage.id), routeId]);
+    if (!routeId || tripDraft.routeIds.includes(routeId)) return;
+    const draft = tripDraft;
+    const groupId = tripView.id;
+    try {
+      const savedRoute = await tf.get(routeId);
+      if (tripDraft !== draft || tripView?.id !== groupId) return;
+      if (!savedRoute) {
+        toast("Saved project not found");
+        return;
+      }
+      draft.routeIds.push(routeId);
+      draft.addedRoutes[routeId] = { ...savedRoute, id: routeId };
+      await persistTripChanges();
+    } catch (e) {
+      toast(`Could not add project: ${e.message}`);
+    }
   };
   document.querySelectorAll("[data-trip-open]").forEach((button) => {
-    button.onclick = () => openRoute(button.dataset.tripOpen);
+    button.onclick = () => {
+      if (tripHasUnsavedChanges()) {
+        toast("Save group changes before editing a project");
+        return;
+      }
+      openRoute(button.dataset.tripOpen);
+    };
   });
   document.querySelectorAll("[data-trip-poi-stage]").forEach((button) => {
     button.onclick = () => {
-      const stage = tripView.stages[Number(button.dataset.tripPoiStage)];
+      const stage = tripStages[Number(button.dataset.tripPoiStage)];
       const poi = stage?.route?.waypoints?.[Number(button.dataset.tripPoiIndex)];
       if (poi) focusPoi(poi);
     };
@@ -1666,44 +1789,88 @@ async function renderTripPanel() {
         const nextIndex = button.hasAttribute("data-trip-up")
           ? index - 1
           : index + 1;
-        const routeIds = tripView.stages.map((stage) => stage.id);
-        [routeIds[index], routeIds[nextIndex]] = [
-          routeIds[nextIndex],
-          routeIds[index],
+        [tripDraft.routeIds[index], tripDraft.routeIds[nextIndex]] = [
+          tripDraft.routeIds[nextIndex],
+          tripDraft.routeIds[index],
         ];
-        persistTripChanges(routeIds);
+        renderTripPanel();
       };
     },
   );
   document.querySelectorAll("[data-trip-remove]").forEach((button) => {
-    button.onclick = () =>
-      persistTripChanges(
-        tripView.stages
-          .map((stage) => stage.id)
-          .filter((routeId) => routeId !== button.dataset.tripRemove),
-      );
+    button.onclick = () => removeTripRoutes([button.dataset.tripRemove]);
   });
+  $("tripRemoveButton").onclick = () => {
+    const routeIds = Array.from($("tripRemoveSelect").selectedOptions).map(
+      (option) => option.value,
+    );
+    removeTripRoutes(routeIds);
+  };
   $("tripDeleteButton").onclick = deleteTrip;
   $("tripBackButton").onclick = () => {
+    if (
+      tripHasUnsavedChanges() &&
+      !confirm("Discard unsaved group changes?")
+    )
+      return;
     empty();
     library();
   };
 }
-async function persistTripChanges(routeIds = tripView?.stages.map((stage) => stage.id)) {
-  if (!tripView || !routeIds) return;
+function tripHasUnsavedChanges() {
+  return (
+    tripDraft.name !== tripView.name ||
+    tripDraft.routeIds.length !== tripView.stages.length ||
+    tripDraft.routeIds.some(
+      (routeId, index) => routeId !== tripView.stages[index]?.id,
+    )
+  );
+}
+async function persistTripChanges() {
+  if (!tripView || !tripDraft || tripSaveInProgress) return;
   const tripId = tripView.id;
-  const name = $("tripNameInput").value.trim();
+  const draft = tripDraft;
+  const name = draft.name.trim();
   if (!name) {
     toast("Enter a group name");
     return;
   }
+  tripSaveInProgress = true;
+  $("tripSaveName").disabled = true;
+  $("tripAddSelect").disabled = true;
+  if ($("tripRemoveSelect")) $("tripRemoveSelect").disabled = true;
+  if ($("tripRemoveButton")) $("tripRemoveButton").disabled = true;
   try {
-    await tf.tripSave({ id: tripId, name, routeIds });
+    await tf.tripSave({ id: tripId, name, routeIds: draft.routeIds });
+    if (tripView?.id !== tripId) return;
     await library();
     await openTrip(tripId);
   } catch (e) {
     toast(`Could not save group: ${e.message}`);
+  } finally {
+    tripSaveInProgress = false;
+    if (tripView?.id === tripId) {
+      if ($("tripSaveName")) $("tripSaveName").disabled = false;
+      if ($("tripAddSelect")) $("tripAddSelect").disabled = false;
+      if ($("tripRemoveSelect"))
+        $("tripRemoveSelect").disabled = !tripDraft.routeIds.length;
+      if ($("tripRemoveButton"))
+        $("tripRemoveButton").disabled = !tripDraft.routeIds.length;
+    }
   }
+}
+async function removeTripRoutes(routeIds) {
+  if (!tripView || !tripDraft || !routeIds.length) return;
+  const selectedIds = new Set(routeIds);
+  const count = tripDraft.routeIds.filter((routeId) =>
+    selectedIds.has(routeId),
+  ).length;
+  if (!count || !confirm(`Remove ${count} day${count === 1 ? "" : "s"} from this group? Saved projects will remain in your library.`))
+    return;
+  tripDraft.routeIds = tripDraft.routeIds.filter(
+    (routeId) => !selectedIds.has(routeId),
+  );
+  await persistTripChanges();
 }
 async function deleteTrip() {
   if (!tripView || !confirm(`Delete group "${tripView.name}"? Saved projects will remain.`))
@@ -1882,8 +2049,25 @@ function hide() {
   $("poiMenu").style.display = "none";
 }
 async function report() {
-  if (!state || !geom.length) return;
-  map.fitBounds(L.latLngBounds(geom), { padding: [55, 55] });
+  const group = tripView;
+  if (!group && (!state || !geom.length)) return;
+  if (group) {
+    const points = group.stages.flatMap((stage) => [
+      ...savedRouteGeometry(stage.route),
+      ...(stage.route?.waypoints || [])
+        .filter((poi) => Number.isFinite(+poi.lat) && Number.isFinite(+poi.lng))
+        .map((poi) => [+poi.lat, +poi.lng]),
+    ]);
+    if (!points.length) {
+      toast("No route or POI geometry to print for this group");
+      return;
+    }
+    if (points.length > 1)
+      map.fitBounds(L.latLngBounds(points), { padding: [55, 55] });
+    else map.setView(points[0], 15);
+  } else {
+    map.fitBounds(L.latLngBounds(geom), { padding: [55, 55] });
+  }
   await new Promise((r) => setTimeout(r, 1500));
   const previousWindow = {
     start: profileWindowStart,
@@ -1896,12 +2080,14 @@ async function report() {
   profileWindowSize = previousWindow.size;
   profile();
   let rect = $("map").getBoundingClientRect(),
-    rows = waypointsByProfileOrder()
-      .map(
-        (w) =>
-          `<div class=road><span>${(w.distance / 1609.344).toFixed(1)} mi</span><b>${esc(w.name)}</b><span>${esc(w.type)}</span><span>${Math.round(w.elevation * 3.28084)} ft</span></div>`,
-      )
-      .join(""),
+    rows = group
+      ? tripReportRoadbook(group)
+      : waypointsByProfileOrder()
+          .map(
+            (w) =>
+              `<div class=road><span>${(w.distance / 1609.344).toFixed(1)} mi</span><b>${esc(w.name)}</b><span>${esc(w.type)}</span><span>${Math.round(w.elevation * 3.28084)} ft</span></div>`,
+          )
+          .join(""),
     r = await tf.report({
       mapRect: {
         x: Math.round(rect.x),
@@ -1910,12 +2096,55 @@ async function report() {
         height: Math.round(rect.height),
       },
       profileData,
-      title: esc(state.name),
-      description: esc(state.description),
-      stats: `<div><b>Distance</b><br>${(state.distance_m / 1609.344).toFixed(2)} mi</div><div><b>Gain</b><br>${$("gain").textContent}</div><div><b>Loss</b><br>${$("loss").textContent}</div>`,
+      title: esc(group ? group.name : state.name),
+      description: group
+        ? esc(group.stages.map((stage, index) => `Day ${index + 1}: ${stage.name}`).join(" · "))
+        : esc(state.description),
+      stats: group
+        ? `<div><b>Days</b><br>${group.stages.length}</div><div><b>Distance</b><br>${$("tripDistance").textContent}</div><div><b>Ascent / Descent</b><br>${$("tripGain").textContent} / ${$("tripLoss").textContent}</div>`
+        : `<div><b>Distance</b><br>${(state.distance_m / 1609.344).toFixed(2)} mi</div><div><b>Gain</b><br>${$("gain").textContent}</div><div><b>Loss</b><br>${$("loss").textContent}</div>`,
       roadbook: rows,
     });
   if (!r.ok) toast("Print preview failed: " + r.message);
+}
+function tripReportRoadbook(trip) {
+  let distanceOffset = 0;
+  const rows = [];
+  trip.stages.forEach((stage, stageIndex) => {
+    const orderedPois = (stage.route?.waypoints || [])
+      .flatMap((poi, poiIndex) =>
+        savedRouteWaypointOccurrences(poi, stage.route).map(
+          ({ waypoint, distance, occurrenceOrder }) => ({
+            poi: waypoint,
+            poiIndex,
+            distance,
+            occurrenceOrder,
+          }),
+        ),
+      )
+      .sort(
+        (a, b) =>
+          a.distance - b.distance ||
+          a.poiIndex - b.poiIndex ||
+          a.occurrenceOrder - b.occurrenceOrder,
+      );
+    orderedPois.forEach(({ poi, distance }) => {
+      const profilePoi = poi.id
+        ? tripProfilePois.find(
+            (item) => item.tripDay === stageIndex + 1 && item.id === poi.id,
+          )
+        : null;
+      const elevation = Number.isFinite(profilePoi?.elevation)
+        ? `${Math.round(profilePoi.elevation * 3.28084)} ft`
+        : "--";
+      rows.push(
+        `<div class=road><span>${((distanceOffset + distance) / 1609.344).toFixed(1)} mi</span><b>${esc(poi.name || "POI")}</b><span>Day ${stageIndex + 1} · ${esc(poi.type || "POI")}</span><span>${elevation}</span></div>`,
+      );
+    });
+    distanceOffset +=
+      +stage.distance_m || lineDist(savedRouteGeometry(stage.route)) || 0;
+  });
+  return rows.join("");
 }
 function exportGeom() {
   let o = [];
