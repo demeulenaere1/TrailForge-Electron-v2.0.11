@@ -140,7 +140,13 @@ function wire() {
   $("print").onclick = report;
   $("gpx").onclick = () => exportFile("gpx");
   $("kml").onclick = () => exportFile("kml");
-  $("earth").onclick = () => state && tf.earth(kml());
+  $("earth").textContent = "Google Earth Pro";
+  $("earth").onclick = openInEarth;
+  const earthWebButton = document.createElement("button");
+  earthWebButton.id = "earthWeb";
+  earthWebButton.textContent = "Google Earth Web";
+  $("earth").after(earthWebButton);
+  earthWebButton.onclick = openInEarthWeb;
   $("search").onclick = search;
   $("placeSearch").onkeydown = (e) => {
     if (e.key === "Enter") {
@@ -577,6 +583,58 @@ function reset(s) {
   s.status = s.policy === "manual" ? "complete" : "pending";
   s.resolvedMode = s.policy === "manual" ? "manual" : null;
 }
+function routeGeometryWithEndpoints(geometry, start, end) {
+  if (
+    !Array.isArray(geometry) ||
+    geometry.length < 2 ||
+    !geometry.every(
+      (point) =>
+        Array.isArray(point) &&
+        Number.isFinite(+point[0]) &&
+        Number.isFinite(+point[1]),
+    )
+  )
+    return null;
+  const maximumSnap =
+      cfg?.smartRouting?.maximumEndpointSnapMeters ?? 35,
+    startGap = dist(start, geometry[0]),
+    endGap = dist(end, geometry.at(-1));
+  if (endGap > maximumSnap) return null;
+
+  const connected = geometry.map((point) => [+point[0], +point[1]]);
+  if (startGap > 0.5) connected.unshift(start);
+  else connected[0] = start;
+  if (dist(end, connected.at(-1)) > 0.5) connected.push(end);
+  else connected[connected.length - 1] = end;
+  return connected;
+}
+function segmentGeometry(segment) {
+  const geometry = segment.geometry || [];
+  if (segment.resolvedMode !== "trail") return geometry;
+  const start = P(segment.fromId),
+    end = P(segment.toId);
+  if (!start || !end) return geometry;
+  return (
+    routeGeometryWithEndpoints(
+      geometry,
+      [start.lat, start.lng],
+      [end.lat, end.lng],
+    ) || geometry
+  );
+}
+function appendGeometry(target, points) {
+  let start = 0;
+  const previous = target.at(-1),
+    first = points[0];
+  if (
+    previous &&
+    first &&
+    previous[0] === first[0] &&
+    previous[1] === first[1]
+  )
+    start = 1;
+  target.push(...points.slice(start));
+}
 function removePoint(pid) {
   snap();
   let i = state.points.findIndex((p) => p.id === pid),
@@ -624,19 +682,20 @@ async function resolve() {
       continue;
     }
     let g = (r.data.features?.[0]?.geometry?.coordinates || []).map((x) => [
-      x[1],
-      x[0],
-    ]);
-    if (
-      !g.length ||
-      dist([b.lat, b.lng], g.at(-1)) >
-        cfg.smartRouting.maximumEndpointSnapMeters
-    ) {
+        x[1],
+        x[0],
+      ]),
+      connected = routeGeometryWithEndpoints(
+        g,
+        [a.lat, a.lng],
+        [b.lat, b.lng],
+      );
+    if (!connected) {
       s.status = "complete";
       s.resolvedMode = "manual";
       toast("No usable trail route was returned; using an off-trail segment");
     } else {
-      s.geometry = g;
+      s.geometry = connected;
       s.status = "complete";
       s.resolvedMode = "trail";
     }
@@ -648,9 +707,10 @@ function draw() {
   lines = [];
   state.segments.forEach((s) => {
     let bad = ["pending", "routing", "unresolved"].includes(s.status),
-      man = s.resolvedMode === "manual";
+      man = s.resolvedMode === "manual",
+      geometry = segmentGeometry(s);
     lines.push(
-      L.polyline(s.geometry, {
+      L.polyline(geometry, {
         color: bad ? "#d28a00" : man ? "#7d3fb2" : "#e65c2f",
         weight: bad || man ? 3 : 5,
         dashArray: bad ? "2 7" : man ? "7 7" : null,
@@ -661,9 +721,7 @@ function draw() {
 function combine() {
   geom = [];
   state.segments.forEach((s) => {
-    let g = s.geometry || [];
-    if (geom.length) g = g.slice(1);
-    geom.push(...g);
+    appendGeometry(geom, segmentGeometry(s));
   });
   let d = lineDist(geom);
   state.distance_m = d;
@@ -1607,11 +1665,26 @@ async function openTrip(tripId) {
 }
 function savedRouteGeometry(route) {
   const geometry = [];
+  const pointsById = new Map(
+    (route?.points || []).map((point) => [point.id, point]),
+  );
   (route?.segments || []).forEach((segment) => {
     let points = Array.isArray(segment.geometry) ? segment.geometry : [];
-    if (geometry.length && points.length) points = points.slice(1);
-    geometry.push(
-      ...points.filter(
+    if (segment.resolvedMode === "trail") {
+      const start = pointsById.get(segment.fromId),
+        end = pointsById.get(segment.toId);
+      if (start && end) {
+        points =
+          routeGeometryWithEndpoints(
+            points,
+            [+start.lat, +start.lng],
+            [+end.lat, +end.lng],
+          ) || points;
+      }
+    }
+    appendGeometry(
+      geometry,
+      points.filter(
         (point) =>
           Array.isArray(point) &&
           Number.isFinite(+point[0]) &&
@@ -2111,6 +2184,9 @@ function tripReportRoadbook(trip) {
   let distanceOffset = 0;
   const rows = [];
   trip.stages.forEach((stage, stageIndex) => {
+    rows.push(
+      `<div class="roadbookDay"><b>Day ${stageIndex + 1}: ${esc(stage.name)}</b></div>`,
+    );
     const orderedPois = (stage.route?.waypoints || [])
       .flatMap((poi, poiIndex) =>
         savedRouteWaypointOccurrences(poi, stage.route).map(
@@ -2149,9 +2225,9 @@ function tripReportRoadbook(trip) {
 function exportGeom() {
   let o = [];
   state.segments.forEach((s) => {
-    let g = s.resolvedMode === "manual" ? dense(s.geometry, 25) : s.geometry;
-    if (o.length) g = g.slice(1);
-    o.push(...g);
+    let points = segmentGeometry(s);
+    if (s.resolvedMode === "manual") points = dense(points, 25);
+    appendGeometry(o, points);
   });
   return o;
 }
@@ -2174,6 +2250,8 @@ function gpx() {
       .join("");
   return `<?xml version="1.0"?><gpx version="1.1" creator="TrailForge 2.1.0" xmlns="http://www.topografix.com/GPX/1/1">${wps}<trk><name>${xml(state.name)}</name><trkseg>${trk}</trkseg></trk></gpx>`;
 }
+const KML_TRAIL_STYLE =
+  '<Style id="trailLine"><LineStyle><color>ff2f5ce6</color><width>6</width></LineStyle></Style>';
 function kml() {
   let g = exportGeom(),
     wps = state.waypoints
@@ -2188,13 +2266,109 @@ function kml() {
           `${p[1]},${p[0]},${ev[Math.round((i * (ev.length - 1)) / Math.max(1, g.length - 1))] || 0}`,
       )
       .join(" ");
-  return `<?xml version="1.0"?><kml xmlns="http://www.opengis.net/kml/2.2"><Document>${wps}<Placemark><LineString><tessellate>1</tessellate><coordinates>${coords}</coordinates></LineString></Placemark></Document></kml>`;
+  return `<?xml version="1.0"?><kml xmlns="http://www.opengis.net/kml/2.2"><Document>${KML_TRAIL_STYLE}${wps}<Placemark><styleUrl>#trailLine</styleUrl><LineString><tessellate>1</tessellate><coordinates>${coords}</coordinates></LineString></Placemark></Document></kml>`;
+}
+function tripGpx() {
+  if (!tripView) return null;
+  const tracks = tripView.stages
+    .map((stage, stageIndex) => {
+      const route = stage.route || {};
+      const geometry = savedRouteGeometry(route);
+      const trackPoints = geometry
+        .map(
+          (point) =>
+            `<trkpt lat="${point[0]}" lon="${point[1]}"><ele>0</ele></trkpt>`,
+        )
+        .join("");
+      const waypoints = (route.waypoints || [])
+        .map(
+          (poi) =>
+            `<wpt lat="${poi.lat}" lon="${poi.lng}"><name>${xml(poi.name || poi.type || "POI")}</name><type>${xml(poi.type || "POI")}</type></wpt>`,
+        )
+        .join("");
+      return `${waypoints}<trk><name>${xml(`Day ${stageIndex + 1}: ${stage.name}`)}</name><trkseg>${trackPoints}</trkseg></trk>`;
+    })
+    .join("");
+  return `<?xml version="1.0"?><gpx version="1.1" creator="TrailForge 2.1.0" xmlns="http://www.topografix.com/GPX/1/1">${tracks}</gpx>`;
+}
+function tripKml() {
+  if (!tripView) return null;
+  const folders = tripView.stages
+    .map((stage, stageIndex) => {
+      const route = stage.route || {};
+      const coordinates = savedRouteGeometry(route)
+        .map((point) => `${point[1]},${point[0]},0`)
+        .join(" ");
+      const waypoints = (route.waypoints || [])
+        .filter(
+          (poi) =>
+            Number.isFinite(+poi.lat) && Number.isFinite(+poi.lng),
+        )
+        .map(
+          (poi) =>
+            `<Placemark><name>${xml(poi.name || poi.type || "POI")}</name><description>${xml(poi.type || "POI")}</description><Point><coordinates>${poi.lng},${poi.lat},0</coordinates></Point></Placemark>`,
+        )
+        .join("");
+      return `<Folder><name>${xml(`Day ${stageIndex + 1}: ${stage.name}`)}</name>${waypoints}<Placemark><name>${xml(`Day ${stageIndex + 1} route`)}</name><styleUrl>#trailLine</styleUrl><LineString><tessellate>1</tessellate><coordinates>${coordinates}</coordinates></LineString></Placemark></Folder>`;
+    })
+    .join("");
+  return `<?xml version="1.0"?><kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>${xml(tripView.name)}</name>${KML_TRAIL_STYLE}${folders}</Document></kml>`;
+}
+async function openInEarth() {
+  const content = tripView ? tripKml() : state ? kml() : null;
+  if (!content) {
+    toast(tripView ? "No group routes to open" : "Open a trip before using Google Earth");
+    return;
+  }
+  try {
+    const result = await tf.earth(content);
+    if (typeof result === "string" && result) {
+      toast(`Google Earth could not open the file: ${result}`);
+    } else {
+      toast(tripView ? "Opening group in Google Earth" : "Opening trip in Google Earth");
+    }
+  } catch (error) {
+    toast(`Could not open Google Earth: ${error.message}`);
+  }
+}
+async function openInEarthWeb() {
+  const content = tripView ? tripKml() : state ? kml() : null;
+  if (!content) {
+    toast(tripView ? "No group routes to open" : "Open a trip before using Google Earth");
+    return;
+  }
+  const name = tripView ? tripView.name : state.name;
+  try {
+    const savedPath = await tf.export({
+      content,
+      defaultName: `${name.replace(/[^a-z0-9]+/gi, "-")}.kml`,
+      type: "kml",
+    });
+    if (!savedPath) return;
+    await tf.earthWeb();
+    toast("KML saved. In Earth Web, choose New > Import file > Upload from device.");
+  } catch (error) {
+    toast(`Could not open Google Earth Web: ${error.message}`);
+  }
 }
 async function exportFile(t) {
-  if (!state || !geom.length) return;
+  const content = tripView
+    ? t === "gpx"
+      ? tripGpx()
+      : tripKml()
+    : state && geom.length
+      ? t === "gpx"
+        ? gpx()
+        : kml()
+      : null;
+  if (!content) {
+    toast(tripView ? "No group routes to export" : "Open a trip before exporting");
+    return;
+  }
+  const name = tripView ? tripView.name : state.name;
   await tf.export({
-    content: t === "gpx" ? gpx() : kml(),
-    defaultName: `${state.name.replace(/[^a-z0-9]+/gi, "-")}.${t}`,
+    content,
+    defaultName: `${name.replace(/[^a-z0-9]+/gi, "-")}.${t}`,
     type: t,
   });
 }

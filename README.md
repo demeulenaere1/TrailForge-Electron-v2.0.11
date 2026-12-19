@@ -26,4 +26,4 @@ Existing acceptance distances remain unchanged and configurable. Overpass corrid
 - POI elevation labels and click-to-map
 - Right-click POI edit, convert to manual, and delete
 - Manual POIs
-- Print report, GPX, KML, Google Earth, and route library
+- Print report, GPX/KML export, Google Earth Pro, Google Earth Web KML import, and route library
